@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "research": "./src/stock_analysis/orchestrator/research_orchestrator.py:stock_analysis"
+  },
+  "env": ".env"
+}

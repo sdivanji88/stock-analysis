@@ -150,7 +150,23 @@ class FinancialStatementTool:
         We extract key sections and summarize when needed.
         """
         try:
-            async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
+            # SEC.gov requires proper User-Agent headers per robots.txt
+            # See: https://www.sec.gov/os/accessing-edgar-data
+            headers = {
+                "User-Agent": "StockAnalysisTool/1.0 (research purposes; compliance@example.com)",
+                "Accept": "text/html,application/xhtml+xml,application/pdf,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Encoding": "gzip, deflate",
+                "Host": "www.sec.gov",
+            }
+
+            async with httpx.AsyncClient(
+                timeout=self.config.timeout_seconds,
+                headers=headers,
+            ) as client:
+                # Add rate limiting delay to respect SEC.gov (max 10 requests/second)
+                import asyncio
+                await asyncio.sleep(0.11)  # 110ms delay = ~9 requests/second
+
                 # Try to fetch the document
                 response = await client.get(url, follow_redirects=True)
                 response.raise_for_status()

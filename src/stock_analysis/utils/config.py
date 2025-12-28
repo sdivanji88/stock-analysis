@@ -61,10 +61,10 @@ class Config(BaseSettings):
         description="Claude model to use for subagents (Haiku has higher rate limits)",
     )
     max_tokens: int = Field(
-        default=4096,
+        default=8192,
         ge=1,
         le=200000,
-        description="Maximum tokens per API request for main orchestrator",
+        description="Maximum tokens per API request for main orchestrator (increased to accommodate full reports with many sources)",
     )
     subagent_max_tokens: int = Field(
         default=2048,

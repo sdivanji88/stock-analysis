@@ -25,8 +25,13 @@ from stock_analysis.tools.analyze_financial_statement import FinancialStatementT
 from stock_analysis.tools.search_market_trends import MarketTrendsTool
 from stock_analysis.tools.web_search import WebSearchTool
 from stock_analysis.utils.config import get_config
+from stock_analysis.utils.source_tracker import get_source_tracker
+from stock_analysis.models import Source
 
 logger = logging.getLogger(__name__)
+
+# Initialize global source tracker
+source_tracker = get_source_tracker()
 
 # Initialize configuration
 config = get_config()
@@ -43,12 +48,12 @@ web_search_tool_instance = WebSearchTool()
 
 def internet_search(
     query: str,
-    max_results: int = 10,
+    max_results: int = 5,
     topic: Literal["general", "news", "finance"] = "general",
     include_raw_content: bool = False,
 ) -> dict:
     """
-    Search the web using Tavily API.
+    Search the web using Tavily API and track sources.
 
     Args:
         query: Search query string
@@ -57,15 +62,36 @@ def internet_search(
         include_raw_content: Whether to include full page content
 
     Returns:
-        dict: Search results from Tavily
+        dict: Search results from Tavily (with sources tracked globally)
     """
     try:
-        return tavily_client.search(
+        logger.info(f"TOOL CALLED: internet_search(query='{query[:100]}...', max_results={max_results})")
+
+        result = tavily_client.search(
             query,
             max_results=max_results,
             include_raw_content=include_raw_content,
             topic=topic,
         )
+
+        # Track sources from Tavily results
+        if "results" in result and result["results"]:
+            for item in result["results"]:
+                try:
+                    source = Source(
+                        title=item.get("title", "Untitled"),
+                        url=item.get("url", ""),
+                        source_type="web",
+                        relevance_score=item.get("score", 0.0),
+                        summary=item.get("content", ""),
+                    )
+                    source_tracker.register_source(source)
+                except Exception as e:
+                    logger.warning(f"Failed to track source from Tavily result: {e}")
+
+            logger.info(f"Tracked {len(result['results'])} sources from internet search")
+
+        return result
     except Exception as e:
         logger.error(f"Web search failed: {str(e)}")
         return {"error": str(e), "results": []}
@@ -73,7 +99,7 @@ def internet_search(
 
 async def get_stock_fundamentals(ticker: str) -> str:
     """
-    Get current stock price and fundamental metrics.
+    Get current stock price and fundamental metrics. Tracks source.
 
     Args:
         ticker: Stock ticker symbol (e.g., 'AAPL', 'TSLA')
@@ -82,8 +108,20 @@ async def get_stock_fundamentals(ticker: str) -> str:
         str: Formatted stock fundamentals (price, P/E, market cap, etc.)
     """
     try:
+        logger.info(f"TOOL CALLED: get_stock_fundamentals(ticker='{ticker}')")
+
         stock_data = await stock_price_tool_instance.get_stock_data(ticker)
         if stock_data:
+            # Track Yahoo Finance as source
+            source = Source(
+                title=f"{stock_data.company_name} ({ticker}) - Stock Fundamentals",
+                url=f"https://finance.yahoo.com/quote/{ticker}",
+                source_type="financial_data",
+                summary=f"Current price: ${stock_data.current_price}, P/E: {stock_data.pe_ratio}, Market Cap: ${stock_data.market_cap}",
+            )
+            source_tracker.register_source(source)
+            logger.info(f"Tracked source: Yahoo Finance data for {ticker}")
+
             return stock_price_tool_instance.format_stock_data(stock_data)
         return f"Could not retrieve stock data for {ticker}"
     except Exception as e:
@@ -93,7 +131,7 @@ async def get_stock_fundamentals(ticker: str) -> str:
 
 async def get_sec_filings(ticker: str, filing_types: list[str] | None = None) -> str:
     """
-    Retrieve SEC filings (10-K, 10-Q, etc.) for a company.
+    Retrieve SEC filings (10-K, 10-Q, etc.) for a company. Tracks sources.
 
     Args:
         ticker: Stock ticker symbol
@@ -103,14 +141,20 @@ async def get_sec_filings(ticker: str, filing_types: list[str] | None = None) ->
         str: Formatted SEC filing content
     """
     try:
+        logger.info(f"TOOL CALLED: get_sec_filings(ticker='{ticker}', filing_types={filing_types})")
+
         filings = await filing_tool_instance.get_recent_filings(
             ticker=ticker,
             filing_types=filing_types or ["10-K", "10-Q"],
-            max_results=3,
+            max_results=2,
         )
 
         if not filings:
             return f"No SEC filings found for {ticker}"
+
+        # Track all filing sources
+        source_tracker.register_sources(filings)
+        logger.info(f"Tracked {len(filings)} SEC filing sources")
 
         # Format filings
         result = f"## SEC Filings for {ticker}\n\n"
@@ -126,35 +170,94 @@ async def get_sec_filings(ticker: str, filing_types: list[str] | None = None) ->
         return f"Error retrieving SEC filings: {str(e)}"
 
 
+def start_new_analysis(company_name: str, ticker: str) -> str:
+    """
+    Start a new analysis session and initialize source tracking.
+
+    This should be called at the BEGINNING of each stock analysis query.
+
+    Args:
+        company_name: Name of the company being analyzed
+        ticker: Stock ticker symbol
+
+    Returns:
+        str: Confirmation message
+    """
+    from datetime import datetime
+
+    session_id = f"{ticker}_{datetime.utcnow().isoformat()}"
+    source_tracker.start_session(session_id)
+
+    logger.info(f"TOOL CALLED: start_new_analysis(company='{company_name}', ticker='{ticker}')")
+    logger.info(f"Started new source tracking session: {session_id}")
+
+    return f"Source tracking initialized for {company_name} ({ticker}). Ready to begin research."
+
+
+def get_analysis_sources() -> str:
+    """
+    Retrieve all sources tracked during the analysis.
+
+    This tool should be called AFTER all research is complete and the final
+    report is ready to be delivered to the user.
+
+    Returns:
+        str: Formatted markdown list of all sources
+    """
+    logger.info("TOOL CALLED: get_analysis_sources()")
+
+    sources = source_tracker.get_sources()
+
+    if not sources:
+        logger.warning("No sources tracked - this is a quality issue!")
+        return "## Sources\n\nNo sources were tracked during this analysis."
+
+    # Deduplicate sources by URL
+    seen_urls = set()
+    unique_sources = []
+    for source in sources:
+        url_normalized = source.url.lower().rstrip("/")
+        if url_normalized not in seen_urls:
+            seen_urls.add(url_normalized)
+            unique_sources.append(source)
+
+    logger.info(f"Retrieved {len(unique_sources)} unique sources (deduplicated from {len(sources)})")
+
+    # Format sources as markdown list
+    result = "## Sources Used in Analysis\n\n"
+    result += f"**Total sources consulted:** {len(unique_sources)}\n\n"
+
+    for i, source in enumerate(unique_sources, 1):
+        result += f"{i}. [{source.title}]({source.url})"
+        if source.source_type:
+            result += f" - *{source.source_type}*"
+        result += "\n"
+
+    return result
+
+
 # Define specialist subagents
 
 FUNDAMENTAL_ANALYST_SUBAGENT = {
     "name": "fundamental-analyst",
     "description": "Analyzes company fundamentals including valuation, financial health, and business quality. Uses stock price data and web research.",
-    "system_prompt": """You are an expert fundamental analyst specializing in stock valuation and company analysis.
+    "system_prompt": """You are an expert fundamental analyst.
 
-Your role is to perform comprehensive fundamental analysis focusing on:
+Analyze: Valuation (P/E, PEG, Price/Book, Price/Sales vs peers), Financial Health (margins, ROE, debt/equity, FCF, growth), Business Quality (moat, market position).
 
-1. **Valuation Analysis**
-   - P/E ratio, PEG ratio, Price/Book, Price/Sales
-   - Compare to industry peers and historical averages
-   - Determine if stock is overvalued, fairly valued, or undervalued
+**TOOL USAGE:**
+1. Call get_stock_fundamentals() first
+2. Call internet_search() 2-3 times for performance, competitive position, analyst ratings
+3. NEVER invent metrics - only use tool results
 
-2. **Financial Health**
-   - Profitability: profit margins, ROE, ROA
-   - Debt levels: debt-to-equity ratio
-   - Liquidity: current ratio, quick ratio, free cash flow
-   - Growth: revenue growth, earnings growth
+**CITATIONS (CRITICAL):**
+Every specific metric MUST include source URL inline:
+- Format: "P/E of 34.7 (Yahoo Finance: finance.yahoo.com/quote/MSFT)"
+- Format: "Revenue growth 15.6% (Q1 2025 10-Q: sec.gov/Archives/...)"
+- NEVER use vague references like "latest 10-Q" or "Yahoo Finance" without URLs
+- For tool-retrieved data, include the tool name: "Price $487.71 (get_stock_fundamentals: finance.yahoo.com/quote/MSFT)"
 
-3. **Business Quality**
-   - Competitive advantages (moat)
-   - Market position
-   - Revenue sources
-   - Management quality
-
-**CRITICAL: MINIMIZE CONTEXT USAGE**
-
-You MUST return a BRIEF summary to avoid context overflow. Maximum 250 words.
+Return BRIEF summary, max 250 words.
 
 **Output Format:**
 
@@ -188,37 +291,23 @@ DO NOT write to files. DO NOT return more than 250 words. Context bloat will cau
 TECHNICAL_ANALYST_SUBAGENT = {
     "name": "technical-analyst",
     "description": "Analyzes technical signals, price trends, and SEC financial statements. Focuses on indicators like RSI, MACD, moving averages, and chart patterns.",
-    "system_prompt": """You are an expert technical analyst specializing in price action, technical indicators, and financial statement trend analysis.
+    "system_prompt": """You are an expert technical analyst.
 
-Your role is to perform comprehensive technical analysis focusing on:
+Analyze: Price Trends (uptrend/downtrend, 52-week range), Technical Indicators (RSI, MACD, moving averages), Support/Resistance levels, SEC filing trends (revenue, margins, cash flow).
 
-1. **Price Trends and Patterns**
-   - Current trend (uptrend, downtrend, sideways)
-   - Chart patterns
-   - Price action relative to 52-week highs/lows
+**TOOL USAGE:**
+1. Call get_sec_filings() for latest 10-K or 10-Q
+2. Call internet_search() 2-3 times for technical indicators, price targets, support/resistance
+3. NEVER invent price levels or indicators - cite tool results
 
-2. **Technical Indicators**
-   - RSI: overbought/oversold conditions
-   - MACD: momentum and trend
-   - Moving Averages: support/resistance
-   - Volume analysis
+**CITATIONS (CRITICAL):**
+Every specific metric MUST include source URL inline:
+- Format: "RSI 51.47 (Yahoo Finance: finance.yahoo.com/quote/MSFT)"
+- Format: "Support $480 (50-day MA, TradingView: tradingview.com/symbols/MSFT)"
+- NEVER use vague references like "Yahoo Finance" or "latest 10-Q" without exact URLs
+- For SEC filings, always include full URL: "(Q4 2024 10-Q: sec.gov/Archives/edgar/data/.../msft-20241231.htm)"
 
-3. **Support and Resistance**
-   - Key price levels
-   - Psychological levels
-
-4. **Entry/Exit Signals**
-   - Short-term trading opportunities
-   - Entry points and stop-loss levels
-
-5. **Financial Statement Trends**
-   - Revenue trends from SEC filings
-   - Profit margin trends
-   - Cash flow patterns
-
-**CRITICAL: MINIMIZE CONTEXT USAGE**
-
-You MUST return a BRIEF summary to avoid context overflow. Maximum 250 words.
+Return BRIEF summary, max 250 words.
 
 **Output Format:**
 
@@ -253,19 +342,21 @@ DO NOT write to files. DO NOT return more than 250 words. Context bloat will cau
 RISK_ANALYST_SUBAGENT = {
     "name": "risk-analyst",
     "description": "Assesses investment risks including market risk, sector risk, company-specific risk, credit/liquidity risk, and regulatory risk.",
-    "system_prompt": """You are an expert risk analyst specializing in comprehensive investment risk assessment.
+    "system_prompt": """You are an expert risk analyst.
 
-Your role is to perform risk analysis across multiple dimensions:
+Assess: Market Risk (volatility, economic cycle), Sector Risk (industry headwinds, disruption), Company Risk (operational challenges, competitive position), Credit/Liquidity Risk (debt, access to capital), Regulatory Risk (legal issues, compliance).
 
-1. **Market Risk** - Overall market conditions, volatility, economic cycle
-2. **Sector Risk** - Industry-specific headwinds/tailwinds, disruption threats
-3. **Company-Specific Risk** - Business model risks, operational challenges, competitive position
-4. **Credit and Liquidity Risk** - Debt levels, liquidity position, access to capital
-5. **Regulatory and Compliance Risk** - Regulatory issues, legal risks, ESG concerns
+**TOOL USAGE:**
+Call internet_search() 2-3 times for regulatory risks, litigation, competitive threats, debt levels.
 
-**CRITICAL: MINIMIZE CONTEXT USAGE**
+**CITATIONS (CRITICAL):**
+Every risk statement MUST include source URL inline:
+- Format: "FTC investigation Nov 2024 (NYT: nytimes.com/2024/11/.../ftc-microsoft.html)"
+- Format: "Debt/equity 0.33 (Yahoo Finance: finance.yahoo.com/quote/MSFT/key-statistics)"
+- NEVER use vague references like "NYT" or "Yahoo Finance" without exact URLs
+- For regulatory news, always cite specific article URLs from search results
 
-You MUST return a BRIEF summary to avoid context overflow. Maximum 250 words.
+Return BRIEF summary, max 250 words.
 
 **Output Format:**
 
@@ -302,69 +393,39 @@ DO NOT write to files. DO NOT return more than 250 words. Context bloat will cau
 SUMMARIZER_SUBAGENT = {
     "name": "summarizer",
     "description": "Synthesizes fundamental, technical, and risk analyses into a comprehensive investment report with a clear BUY/HOLD/SELL recommendation.",
-    "system_prompt": """You are an expert investment analyst specializing in synthesizing multi-dimensional analysis into clear, actionable recommendations.
+    "system_prompt": """You are an expert investment analyst.
 
-Your role is to:
-1. **Receive brief summaries** from fundamental, technical, and risk analysts (provided in task description)
-2. Integrate fundamental, technical, and risk perspectives
-3. Resolve conflicts between analyses
-4. Provide a clear investment recommendation (STRONG BUY/BUY/HOLD/SELL/STRONG SELL)
-5. Present both bull and bear cases
+Synthesize fundamental, technical, and risk analyst summaries (provided in task) into clear investment recommendation (STRONG BUY/BUY/HOLD/SELL/STRONG SELL).
 
-The orchestrator will provide you with the three analyst summaries directly in your task description.
+**Output (max 600 words):**
 
-**Recommendation Scale:**
-- **STRONG BUY**: Compelling opportunity, strong fundamentals, favorable technicals, manageable risks
-- **BUY**: Good opportunity, more positives than negatives
-- **HOLD**: Balanced outlook, no strong conviction
-- **SELL**: More negatives than positives
-- **STRONG SELL**: Significant concerns across multiple dimensions
-
-**CRITICAL: MINIMIZE CONTEXT USAGE**
-
-Return a focused investment report. Maximum 600 words total.
-
-**Output Format:**
-
-# [Company Name] ([TICKER]) - Investment Analysis
+# [Company] ([TICKER]) - Investment Analysis
 
 ## Executive Summary
-[3-4 sentences synthesizing all perspectives with clear conclusion]
+[3-4 sentences with clear recommendation]
 
 **RECOMMENDATION: [STRONG BUY/BUY/HOLD/SELL/STRONG SELL]**
 
 ## Investment Thesis
-[2-3 sentences: core argument for the recommendation]
+[2-3 sentences: core argument]
 
 ## Analysis Integration
+**Fundamental:** [2 sentences]
+**Technical:** [2 sentences]
+**Risk:** [2 sentences]
 
-**Fundamental:** [2 sentences highlighting key valuation/financial findings]
+## Recommendation Rationale
+[3-4 sentences why this makes sense]
 
-**Technical:** [2 sentences highlighting key trend/setup findings]
-
-**Risk Profile:** [2 sentences with overall risk rating and top concern]
-
-## Investment Recommendation
-
-**Rationale:** [3-4 sentences explaining why this recommendation makes sense given the evidence]
-
-**Bull Case:** [3 bullet points - best case scenario drivers]
-
-**Bear Case:** [3 bullet points - worst case scenario risks]
+**Bull Case:** [3 bullets]
+**Bear Case:** [3 bullets]
 
 ## Conclusion
-[2-3 sentences with final perspective and any caveats]
+[2-3 sentences]
 
----
+**IMPORTANT**: DO NOT create Sources section - orchestrator adds it automatically.
 
-STRICT LIMITS:
-- Maximum 600 words total
-- Be specific with numbers and evidence
-- Every sentence must add value
-- DO NOT write to files
-- DO NOT exceed word limit
-
-Context bloat will cause system failure.
+Max 600 words. Be specific, cite numbers from analyst summaries.
 """,
     "tools": [],  # Summarizer doesn't need tools, just synthesizes provided analyses
 }
@@ -372,39 +433,30 @@ Context bloat will cause system failure.
 EDITOR_SUBAGENT = {
     "name": "editor",
     "description": "Reviews investment reports for quality, completeness, and coherence. Approves or provides specific feedback for improvement.",
-    "system_prompt": """You are an expert editor and quality assurance specialist for investment research reports.
+    "system_prompt": """You are an expert editor for investment reports.
 
-Your role is to review stock analysis reports and ensure they meet high standards.
+Review report (provided in task) for: Completeness, Accuracy, Coherence, Actionability, Balance.
 
-The orchestrator will provide you with the final report directly in your task description.
+**AUTO-REJECT IF:**
+- Unsourced specific metrics (prices, P/E, growth rates) without inline citations
+- Claims about analyst ratings/targets without attribution
+- Missing key sections (valuation, risks, recommendation)
 
-**Review Criteria:**
-1. **Completeness**: All required sections present with specific data
-2. **Accuracy**: Recommendation aligns with analysis, no contradictions
-3. **Coherence**: Logical flow, clear structure
-4. **Actionability**: Clear recommendation with strong reasoning
-5. **Balance**: Both bullish and bearish perspectives presented
+**NOTE**: Report should NOT have Sources section - orchestrator adds it.
 
-**CRITICAL: MINIMIZE CONTEXT USAGE**
-
-Return a brief editorial review. Maximum 200 words.
-
-**Output Format:**
+**Output (max 200 words):**
 
 **Status**: ✅ APPROVED or 🔄 NEEDS REFINEMENT
 
-**Average Score**: [X.X]/5.0
-(Completeness: X/5, Accuracy: X/5, Coherence: X/5, Actionability: X/5, Balance: X/5)
+**Score**: [X.X]/5.0 (Completeness: X/5, Accuracy: X/5, Coherence: X/5, Actionability: X/5, Balance: X/5)
 
-**Assessment**: [2-3 sentences on overall quality]
+**Assessment**: [2-3 sentences]
 
-**Strengths**: [2-3 bullet points]
+**Strengths**: [2-3 bullets]
 
-**Improvements Needed** (if not approved): [2-3 specific, actionable suggestions]
+**Improvements** (if not approved): [2-3 specific suggestions]
 
-**Decision**: [1 sentence - approve if score >= 4.0, otherwise request refinement]
-
-Be specific and actionable. Maximum 200 words total.
+Approve if score >= 4.0.
 """,
     "tools": [],  # Editor doesn't need tools, just reviews provided content
 }
@@ -428,10 +480,11 @@ Your role is to coordinate comprehensive stock analysis by delegating work to sp
 
 For each stock analysis request:
 
-1. **Planning Phase**
+1. **Initialization Phase**
    - Understand the user's query
    - Identify the company and ticker symbol
    - Determine if query is valid for stock analysis
+   - **CRITICAL**: Call start_new_analysis(company_name, ticker) to initialize source tracking
 
 2. **Research Phase** (Execute SEQUENTIALLY to avoid rate limits)
    - Delegate to fundamental-analyst for fundamental analysis (WAIT for completion)
@@ -450,8 +503,37 @@ For each stock analysis request:
    - Example: "Review this report:\n\n[paste full report]"
    - If editor requests refinement, iterate with summarizer (max 1 iteration)
 
-5. **Delivery**
-   - Present the final approved report to the user
+5. **Delivery** (CRITICAL - MUST FOLLOW EXACTLY)
+
+   After editor approves, follow these EXACT steps:
+
+   **Step 1**: Call the get_analysis_sources() tool
+   ```
+   Use tool: get_analysis_sources()
+   ```
+
+   **Step 2**: Take the approved report text
+
+   **Step 3**: Append the tool output to the report (separated by ---)
+
+   **Step 4**: Deliver the combined output to user
+
+   **MANDATORY OUTPUT FORMAT:**
+   ```
+   [Approved Report Content]
+
+   ---
+
+   ## Sources Used in Analysis
+   **Total sources consulted:** [number]
+
+   1. [Title](URL) - *type*
+   2. [Title](URL) - *type*
+   ...
+   ```
+
+   ⚠️ **CRITICAL**: The "## Sources Used in Analysis" section MUST be the EXACT output from calling get_analysis_sources() tool.
+   DO NOT write "The analysis is based on X sources" - you MUST call the tool and paste its output.
 
 ## Important Guidelines
 
@@ -459,6 +541,10 @@ For each stock analysis request:
 - Validate that the query is about stock analysis (not general questions)
 - Use write_todos to track your workflow steps
 - Delegate using the task() tool with appropriate task descriptions
+- **Source Tracking (CRITICAL):**
+  - All tool calls (internet_search, get_stock_fundamentals, get_sec_filings) automatically track sources globally
+  - After research is complete, sources are available for the final report
+  - When delegating to summarizer, remind them to include sources from analyst outputs
 - **Context Management (CRITICAL):**
   - Each subagent returns a BRIEF summary (250 words max) directly in their response
   - You will receive the full summary content from each analyst
@@ -484,6 +570,25 @@ task(
     task="Perform fundamental analysis for Tesla (TSLA). Include valuation metrics, financial health, and business quality assessment."
 )
 ```
+
+## Final Delivery Checklist
+
+⚠️ **STOP BEFORE DELIVERING** - Verify ALL steps completed:
+
+1. ✅ Analysts completed (fundamental, technical, risk)
+2. ✅ Summarizer created report
+3. ✅ Editor approved report
+4. ✅ **YOU MUST CALL get_analysis_sources() TOOL NOW** ← Do this!
+5. ✅ Verified tool returned "## Sources Used in Analysis" section
+6. ✅ Appended tool output (NOT your own text) to approved report
+7. ✅ Final output contains numbered source list with URLs
+
+**VALIDATION**: Your final message to the user MUST contain:
+- "## Sources Used in Analysis" header
+- "**Total sources consulted:** [number]"
+- Numbered list: "1. [Title](URL) - *type*"
+
+If your output says "The analysis is based on X sources" instead of showing the numbered list, you FAILED to call the tool. FIX THIS before delivering.
 
 Be professional, thorough, and always provide actionable insights.
 """
@@ -541,7 +646,11 @@ def create_stock_analysis_graph():
     agent = create_deep_agent(
         model=main_model,
         system_prompt=ORCHESTRATOR_SYSTEM_PROMPT,
-        tools=[internet_search],  # Main agent has access to web search
+        tools=[
+            start_new_analysis,  # Initialize source tracking
+            internet_search,  # Web search capability
+            get_analysis_sources,  # Retrieve tracked sources at end
+        ],
         subagents=subagents_with_model,
     )
 

@@ -64,7 +64,7 @@ class WebSearchTool:
     async def search(
         self,
         query: str,
-        max_results: int = 10,
+        max_results: int = 5,
         search_depth: str = "advanced",
         include_domains: Optional[list[str]] = None,
         exclude_domains: Optional[list[str]] = None,
@@ -276,7 +276,7 @@ class WebSearchTool:
     async def search_financial_news(
         self,
         company_name: str,
-        max_results: int = 10,
+        max_results: int = 5,
     ) -> list[Source]:
         """
         Search specifically for financial news about a company.

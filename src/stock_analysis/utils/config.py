@@ -13,10 +13,10 @@ The Config class handles:
 - Clear error messages for missing required configuration
 """
 
-import os
-from typing import Any, Optional
+from typing import Any, Literal
+from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,24 +41,46 @@ class Config(BaseSettings):
         extra="ignore",  # Ignore extra env vars not defined here
     )
 
-    # Required API Keys
-    anthropic_api_key: str = Field(
-        ...,
-        description="Anthropic API key for Claude model access",
+    # Provider credentials
+    anthropic_api_key: str | None = Field(
+        default=None,
+        description="Anthropic API key, required when LLM_PROVIDER is anthropic",
     )
     tavily_api_key: str = Field(
         ...,
         description="Tavily API key for web search functionality",
     )
+    langfuse_public_key: str | None = Field(
+        default=None,
+        description="Langfuse public key; enable tracing only with the complete Langfuse configuration",
+    )
+    langfuse_secret_key: str | None = Field(
+        default=None,
+        description="Langfuse secret key; enable tracing only with the complete Langfuse configuration",
+    )
+    langfuse_base_url: str | None = Field(
+        default=None,
+        description="Langfuse Cloud region or self-hosted URL (HTTP allowed only for loopback hosts)",
+    )
+
+    # Model Provider Configuration
+    llm_provider: Literal["anthropic", "ollama"] = Field(
+        default="anthropic",
+        description="Provider used for the orchestrator and its subagents",
+    )
+    ollama_base_url: str = Field(
+        default="http://localhost:11434",
+        description="Base URL of the Ollama server when LLM_PROVIDER is ollama",
+    )
 
     # Model Configuration
     default_model: str = Field(
         default="claude-3-5-sonnet-20241022",
-        description="Default Claude model to use for main orchestrator",
+        description="Main orchestrator model name for the selected provider",
     )
     subagent_model: str = Field(
         default="claude-3-5-haiku-20241022",
-        description="Claude model to use for subagents (Haiku has higher rate limits)",
+        description="Subagent model name for the selected provider",
     )
     max_tokens: int = Field(
         default=8192,
@@ -122,7 +144,7 @@ class Config(BaseSettings):
     @field_validator("temperature")
     @classmethod
     def validate_temperature(cls, v: float) -> float:
-        """Ensure temperature is within valid range for Claude API."""
+        """Ensure temperature is supported by all configured chat providers."""
         if not (0.0 <= v <= 1.0):
             raise ValueError("Temperature must be between 0.0 and 1.0")
         return v
@@ -130,14 +152,14 @@ class Config(BaseSettings):
     @field_validator("max_tokens", "subagent_max_tokens")
     @classmethod
     def validate_max_tokens(cls, v: int) -> int:
-        """Ensure max_tokens is reasonable for Claude API."""
+        """Ensure max_tokens is reasonable for the configured provider."""
         if v < 1:
             raise ValueError("max_tokens must be at least 1")
         if v > 200000:
             raise ValueError("max_tokens cannot exceed 200000")
         return v
 
-    @field_validator("anthropic_api_key", "tavily_api_key")
+    @field_validator("tavily_api_key")
     @classmethod
     def validate_api_keys(cls, v: str, info: Any) -> str:
         """
@@ -153,6 +175,66 @@ class Config(BaseSettings):
                 f"Please update your .env file with a real API key."
             )
         return v
+
+    @field_validator("langfuse_public_key", "langfuse_secret_key")
+    @classmethod
+    def validate_langfuse_keys(cls, v: str | None, info: Any) -> str | None:
+        """Reject values copied from example configuration when tracing is enabled."""
+        if v is None:
+            return None
+        if not v.strip() or v.startswith("your_") or v.endswith("..."):
+            raise ValueError(f"{info.field_name} must be set to a valid Langfuse key.")
+        return v
+
+    @field_validator("langfuse_base_url")
+    @classmethod
+    def validate_langfuse_base_url(cls, v: str | None) -> str | None:
+        """Allow HTTPS endpoints, plus HTTP only for a local loopback Langfuse server."""
+        if v is None:
+            return None
+        parsed = urlparse(v)
+        loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+        is_local_http = parsed.scheme == "http" and parsed.hostname in loopback_hosts
+        if not parsed.netloc or (parsed.scheme != "https" and not is_local_http):
+            raise ValueError(
+                "langfuse_base_url must be an HTTPS URL, or an HTTP URL for a loopback host."
+            )
+        return v.rstrip("/")
+
+    @model_validator(mode="after")
+    def validate_selected_provider(self) -> "Config":
+        """
+        Validate only the credentials required by the active provider.
+
+        Keeping this decision in configuration means local Ollama usage does not
+        require a placeholder Anthropic key, while Anthropic failures still occur
+        at startup rather than during an analysis request.
+        """
+        if self.llm_provider == "anthropic":
+            if (
+                not self.anthropic_api_key
+                or self.anthropic_api_key.startswith("your_")
+            ):
+                raise ValueError(
+                    "anthropic_api_key must be set to a valid API key when "
+                    "LLM_PROVIDER is anthropic."
+                )
+        langfuse_values = (
+            self.langfuse_public_key,
+            self.langfuse_secret_key,
+            self.langfuse_base_url,
+        )
+        if any(value is not None for value in langfuse_values) and not all(langfuse_values):
+            raise ValueError(
+                "LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, and LANGFUSE_BASE_URL "
+                "must either all be set or all be omitted."
+            )
+        return self
+
+    @property
+    def langfuse_enabled(self) -> bool:
+        """Whether complete Langfuse credentials are configured for this process."""
+        return self.langfuse_public_key is not None
 
     def get_authoritative_domains(self) -> list[str]:
         """
@@ -199,7 +281,7 @@ class Config(BaseSettings):
 # Global configuration instance
 # This singleton pattern provides a single source of truth for configuration
 # across the entire application.
-_config: Optional[Config] = None
+_config: Config | None = None
 
 
 def get_config() -> Config:

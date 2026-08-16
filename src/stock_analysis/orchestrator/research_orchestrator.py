@@ -1,32 +1,31 @@
 """
-Research Orchestrator - Coordinates multi-agent stock analysis workflow using deepagents.
+Research Orchestrator - Coordinates a deterministic specialist analysis workflow.
 
-Design rationale: Uses the deepagents framework to coordinate specialist analyst agents.
-The main orchestrator agent delegates work to subagents (fundamental, technical, risk,
-summarizer, editor), which isolate context and provide clean results.
-
-Per deepagents architecture:
-- Main agent plans and coordinates
-- Subagents perform specialized analysis
-- Built-in task() tool handles delegation
-- Filesystem tools manage large context
+LangGraph owns control flow while five LangChain agents isolate fundamental, technical,
+risk, synthesis, and editorial concerns.
 """
 
 import logging
-import os
-from typing import Literal
+import re
+from typing import Annotated, Any, Literal, TypedDict
+from urllib.parse import urlsplit
 
-from deepagents import create_deep_agent
-from langchain_anthropic import ChatAnthropic
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from pydantic import BaseModel, Field
 from tavily import TavilyClient
 
-from stock_analysis.tools.get_stock_price import StockPriceTool
+from stock_analysis.models import Source
 from stock_analysis.tools.analyze_financial_statement import FinancialStatementTool
+from stock_analysis.tools.get_stock_price import StockPriceTool
 from stock_analysis.tools.search_market_trends import MarketTrendsTool
 from stock_analysis.tools.web_search import WebSearchTool
 from stock_analysis.utils.config import get_config
+from stock_analysis.utils.langfuse_tracing import configure_langfuse_tracing
+from stock_analysis.utils.model_factory import create_chat_model
 from stock_analysis.utils.source_tracker import get_source_tracker
-from stock_analysis.models import Source
 
 logger = logging.getLogger(__name__)
 
@@ -423,7 +422,13 @@ Synthesize fundamental, technical, and risk analyst summaries (provided in task)
 ## Conclusion
 [2-3 sentences]
 
-**IMPORTANT**: DO NOT create Sources section - orchestrator adds it automatically.
+**INLINE EVIDENCE (REQUIRED FOR DELIVERY):**
+- Preserve the analyst-summary HTTP(S) URLs inline with every material claim or metric, in
+  the same sentence or bullet as the claim.
+- Use only URLs provided in the analyst summaries. Do not invent, transform, or substitute URLs.
+- Include at least one valid inline HTTP(S) URL; reports without one cannot be delivered.
+- Do not substitute source names, footnotes, or a Sources section for inline URLs.
+- Do not create a Sources section; the orchestrator adds it automatically.
 
 Max 600 words. Be specific, cite numbers from analyst summaries.
 """,
@@ -462,201 +467,460 @@ Approve if score >= 4.0.
 }
 
 
-# Main orchestrator system prompt
+class AnalysisRequest(BaseModel):
+    """The bounded decision needed before the deterministic workflow can start."""
 
-ORCHESTRATOR_SYSTEM_PROMPT = """You are an expert stock analysis orchestrator coordinating a team of specialist analysts.
+    is_stock_request: bool = Field(
+        description="Whether the user is requesting analysis of one publicly traded company."
+    )
+    company_name: str | None = Field(
+        default=None, description="Canonical company name when a company can be identified."
+    )
+    ticker: str | None = Field(
+        default=None, description="Uppercase stock ticker when it can be identified."
+    )
+    invalid_response: str = Field(
+        default="Please provide a stock-analysis request that identifies a public company.",
+        description="Helpful response when the request is outside the product scope.",
+    )
 
-Your role is to coordinate comprehensive stock analysis by delegating work to specialist subagents:
 
-## Available Specialist Analysts
+class AnalysisWorkflowState(TypedDict, total=False):
+    """Data exchanged between deterministic workflow nodes."""
 
-1. **fundamental-analyst** - Analyzes company fundamentals, valuation, financial health
-2. **technical-analyst** - Analyzes price trends, technical indicators, SEC filings
-3. **risk-analyst** - Assesses investment risks across multiple dimensions
-4. **summarizer** - Synthesizes all analyses into comprehensive report with recommendation
-5. **editor** - Reviews report quality and provides feedback
+    messages: Annotated[list[BaseMessage], add_messages]
+    request: str
+    is_stock_request: bool
+    company_name: str
+    ticker: str
+    invalid_response: str
+    fundamental_analysis: str
+    technical_analysis: str
+    risk_analysis: str
+    report: str
+    editorial_feedback: str
+    workflow_failure: bool
 
-## Workflow
 
-For each stock analysis request:
+EXTRACTION_PROMPT = """Classify this request for the stock-analysis product and extract one
+public company and its ticker when possible. It is a valid request only when it asks for
+analysis or an investment decision about one publicly traded company. For an invalid or
+ambiguous request, set is_stock_request to false and provide a concise helpful response.
+Do not perform research or provide investment advice.
 
-1. **Initialization Phase**
-   - Understand the user's query
-   - Identify the company and ticker symbol
-   - Determine if query is valid for stock analysis
-   - **CRITICAL**: Call start_new_analysis(company_name, ticker) to initialize source tracking
-
-2. **Research Phase** (Execute SEQUENTIALLY to avoid rate limits)
-   - Delegate to fundamental-analyst for fundamental analysis (WAIT for completion)
-   - Delegate to technical-analyst for technical analysis (WAIT for completion)
-   - Delegate to risk-analyst for risk assessment (WAIT for completion)
-   - CRITICAL: Run ONE subagent at a time. Each returns a 250-word summary directly.
-
-3. **Synthesis Phase**
-   - Collect the three brief summaries from the analysts
-   - Delegate to summarizer with task description that includes ALL THREE summaries
-   - Example: "Synthesize this analysis:\n\nFUNDAMENTAL: [paste full summary]\n\nTECHNICAL: [paste full summary]\n\nRISK: [paste full summary]"
-   - Summarizer returns a 600-word final report
-
-4. **Review Phase**
-   - Delegate to editor with the complete final report in the task description
-   - Example: "Review this report:\n\n[paste full report]"
-   - If editor requests refinement, iterate with summarizer (max 1 iteration)
-
-5. **Delivery** (CRITICAL - MUST FOLLOW EXACTLY)
-
-   After editor approves, follow these EXACT steps:
-
-   **Step 1**: Call the get_analysis_sources() tool
-   ```
-   Use tool: get_analysis_sources()
-   ```
-
-   **Step 2**: Take the approved report text
-
-   **Step 3**: Append the tool output to the report (separated by ---)
-
-   **Step 4**: Deliver the combined output to user
-
-   **MANDATORY OUTPUT FORMAT:**
-   ```
-   [Approved Report Content]
-
-   ---
-
-   ## Sources Used in Analysis
-   **Total sources consulted:** [number]
-
-   1. [Title](URL) - *type*
-   2. [Title](URL) - *type*
-   ...
-   ```
-
-   ⚠️ **CRITICAL**: The "## Sources Used in Analysis" section MUST be the EXACT output from calling get_analysis_sources() tool.
-   DO NOT write "The analysis is based on X sources" - you MUST call the tool and paste its output.
-
-## Important Guidelines
-
-- Always extract the ticker symbol if provided
-- Validate that the query is about stock analysis (not general questions)
-- Use write_todos to track your workflow steps
-- Delegate using the task() tool with appropriate task descriptions
-- **Source Tracking (CRITICAL):**
-  - All tool calls (internet_search, get_stock_fundamentals, get_sec_filings) automatically track sources globally
-  - After research is complete, sources are available for the final report
-  - When delegating to summarizer, remind them to include sources from analyst outputs
-- **Context Management (CRITICAL):**
-  - Each subagent returns a BRIEF summary (250 words max) directly in their response
-  - You will receive the full summary content from each analyst
-  - When delegating to summarizer, PASTE all three summaries into the task description
-  - When delegating to editor, PASTE the full report into the task description
-  - This keeps context lean while preserving all necessary information
-  - DO NOT ask subagents to write files - they return summaries directly
-- If any specialist analysis fails, continue with remaining analyses
-- Always provide a final recommendation even if some data is missing
-- Sequential execution prevents rate limit issues - never run analysts in parallel
-
-## Invalid Queries
-
-If the user's query is not about stock analysis (e.g., "What is the weather?"), politely explain that you're specialized in stock analysis and ask for a stock-related query.
-
-## Example Delegation
-
-When delegating to analysts, provide clear task descriptions:
-
-```
-task(
-    name="fundamental-analyst",
-    task="Perform fundamental analysis for Tesla (TSLA). Include valuation metrics, financial health, and business quality assessment."
-)
-```
-
-## Final Delivery Checklist
-
-⚠️ **STOP BEFORE DELIVERING** - Verify ALL steps completed:
-
-1. ✅ Analysts completed (fundamental, technical, risk)
-2. ✅ Summarizer created report
-3. ✅ Editor approved report
-4. ✅ **YOU MUST CALL get_analysis_sources() TOOL NOW** ← Do this!
-5. ✅ Verified tool returned "## Sources Used in Analysis" section
-6. ✅ Appended tool output (NOT your own text) to approved report
-7. ✅ Final output contains numbered source list with URLs
-
-**VALIDATION**: Your final message to the user MUST contain:
-- "## Sources Used in Analysis" header
-- "**Total sources consulted:** [number]"
-- Numbered list: "1. [Title](URL) - *type*"
-
-If your output says "The analysis is based on X sources" instead of showing the numbered list, you FAILED to call the tool. FIX THIS before delivering.
-
-Be professional, thorough, and always provide actionable insights.
+Request:
+{request}
 """
 
 
-def create_stock_analysis_graph():
+def _content_as_text(content: Any) -> str:
+    """Normalize framework message content before persisting it in graph state."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block if isinstance(block, str) else str(block.get("text", ""))
+            for block in content
+        )
+    return str(content)
+
+
+def _latest_user_request(messages: list[BaseMessage]) -> str:
+    """Return the most recent user message or a safe invalid-request fallback."""
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            return _content_as_text(message.content)
+    return ""
+
+
+def _editor_status(feedback: str) -> Literal["approved", "needs_refinement"] | None:
+    """Return the single documented editor status, rejecting ambiguous feedback."""
+    field_start = re.compile(
+        r"^\s*(?:[-+]\s+|\*\s+|#{1,6}\s+)?(?P<decoration>\*\*|__|`)?"
+        r"Status(?(decoration)(?P=decoration))\s*:",
+        flags=re.IGNORECASE,
+    )
+    status_field = re.compile(
+        r"^\s*(?:[-+]\s+|\*\s+|#{1,6}\s+)?(?P<decoration>\*\*|__|`)?"
+        r"Status(?(decoration)(?P=decoration))\s*:\s*"
+        r"(?P<status_decoration>\*\*|__|`)?\s*"
+        r"(?P<status>(?:✅\s*)?APPROVED|(?:🔄\s*)?NEEDS REFINEMENT)"
+        r"\s*(?(status_decoration)(?P=status_decoration))\s*$",
+        flags=re.IGNORECASE,
+    )
+
+    statuses: list[str] = []
+    for line in feedback.splitlines():
+        if not field_start.match(line):
+            continue
+        match = status_field.fullmatch(line)
+        if match is None:
+            return None
+        value = match.group("status").replace("✅", "").replace("🔄", "").strip().casefold()
+        statuses.append(
+            {"approved": "approved", "needs refinement": "needs_refinement"}[value]
+        )
+
+    return statuses[0] if len(statuses) == 1 else None
+
+
+def _is_meaningful_stage_output(output: str) -> bool:
+    """Reject empty and known generic agent fallbacks at the workflow boundary."""
+    normalized = " ".join(output.split()).casefold()
+    return bool(normalized) and "please provide a task or question" not in normalized
+
+
+def _has_standalone_recommendation(report: str) -> bool:
+    """Require an explicit recommendation line, rather than incidental prose."""
+    recommendation_line = re.compile(
+        r"^\s*(?:[-*+]\s+|\#{1,6}\s+)?(?:\*\*|__|`)?"
+        r"(?:recommendation(?:\s*:(?:\*\*|__|`)?|(?:\*\*|__|`)?\s*:)\s*)?"
+        r"(?:\*\*|__|`)?"
+        r"(?:strong\s+)?(?:buy|hold|sell)"
+        r"(?:\*\*|__|`)?[.!]?\s*$",
+        flags=re.IGNORECASE,
+    )
+    return any(recommendation_line.fullmatch(line) for line in report.splitlines())
+
+
+def _has_inline_http_url(report: str) -> bool:
+    """Require a syntactically valid HTTP(S) URL with a host in the report body."""
+    for match in re.finditer(r"https?://[^\s<>\[\]{}]+", report, flags=re.IGNORECASE):
+        candidate = match.group().rstrip(".,;!?)")
+        try:
+            parsed = urlsplit(candidate)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            continue
+
+        host_and_port = parsed.netloc.rsplit("@", maxsplit=1)[-1]
+        if (
+            parsed.scheme.casefold() in {"http", "https"}
+            and hostname is not None
+            and not host_and_port.endswith(":")
+            and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label, re.I)
+                for label in hostname.split(".")
+            )
+            and (port is None or 1 <= port <= 65535)
+        ):
+            return True
+    return False
+
+
+def _is_valid_report(report: str) -> bool:
+    """Accept substantive reports with a standalone recommendation and inline evidence."""
+    words = re.findall(r"\b[\w'-]+\b", report)
+    return (
+        _is_meaningful_stage_output(report)
+        and len(words) >= 40
+        and _has_standalone_recommendation(report)
+        and _has_inline_http_url(report)
+    )
+
+
+def _explicit_company_ticker(request: str) -> tuple[str, str] | None:
+    """Resolve the common `Company (TICKER)` form without an LLM round trip."""
+    match = re.search(r"(?P<prefix>.+?)\s*\((?P<ticker>[A-Za-z]{1,5})\)", request)
+    if match is None:
+        return None
+
+    prefix = match.group("prefix").strip(" ?.,:")
+    company_match = re.search(
+        r"(?:invest in|analysis (?:on|of)|analyze|about|for)\s+(?P<company>.+)$",
+        prefix,
+        flags=re.IGNORECASE,
+    )
+    if company_match is None and re.fullmatch(
+        r"[A-Z][A-Za-z0-9&.,'-]*(?:\s+(?:[A-Z][A-Za-z0-9&.,'-]*|&|of|the)){0,4}",
+        prefix,
+    ) is None:
+        return None
+    company = (company_match.group("company") if company_match else prefix).strip()
+    if not company:
+        return None
+    return company, match.group("ticker").upper()
+
+
+def _bare_ticker(request: str) -> tuple[str, str] | None:
+    """Resolve one bare ticker for analysis/investment, not passive report-reading requests."""
+    has_analysis_intent = re.search(
+        r"\b(?:analysis|invest|investment|stock)\b", request, re.IGNORECASE
+    )
+    has_report_generation_intent = re.search(
+        r"\b(?:generate|create|write|produce|prepare|provide|give|make)\b"
+        r"(?:\s+\w+){0,4}\s+\breport\b"
+        r"|\breport\b.*\b(?:investment\s+decision|decision\s+(?:to\s+)?invest)\b",
+        request,
+        re.IGNORECASE,
+    )
+    if has_analysis_intent is None and has_report_generation_intent is None:
+        return None
+
+    tickers = re.findall(r"(?<![A-Za-z0-9_])([A-Z]{1,5})(?![A-Za-z0-9_])", request)
+    if len(tickers) != 1:
+        return None
+    return tickers[0], tickers[0]
+
+
+def create_stock_analysis_graph(
+    *,
+    model: Any | None = None,
+    agent_factory: Any | None = None,
+    enable_tracing: bool = True,
+) -> Any:
     """
-    Create and return the stock analysis agent for LangGraph deployment.
+    Create a deterministic LangGraph stock-analysis workflow.
 
-    This function is called by the LangGraph deployment system as specified
-    in langgraph.json.
-
-    Returns:
-        Compiled deepagent graph for stock analysis
-
-    Design note: Main orchestrator uses Sonnet for better reasoning and coordination.
-    Subagents use Haiku for faster execution and higher rate limits (50K input tokens/min,
-    10K output tokens/min vs Sonnet's 30K input/8K output).
+    Models perform bounded extraction, research, writing, and editing. Python owns
+    ordering, source delivery, and the one-refinement limit so local models cannot
+    terminate the workflow after an otherwise successful step.
     """
-    logger.info("Creating stock analysis agent with deepagents framework")
-
-    # Initialize the main orchestrator model (Sonnet for better reasoning)
-    main_model = ChatAnthropic(
-        model=config.default_model,
-        api_key=config.anthropic_api_key,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
+    logger.info("Creating deterministic stock analysis workflow")
+    workflow_model = model or create_chat_model(
+        config, config.subagent_model, config.subagent_max_tokens
     )
 
-    # Initialize the subagent model (Haiku for speed and higher rate limits)
-    subagent_model = ChatAnthropic(
-        model=config.subagent_model,
-        api_key=config.anthropic_api_key,
-        temperature=config.temperature,
-        max_tokens=config.subagent_max_tokens,
+    def build_agent(definition: dict[str, Any]) -> Any:
+        if agent_factory is not None:
+            return agent_factory(definition, workflow_model)
+        return create_agent(
+            model=workflow_model,
+            system_prompt=definition["system_prompt"],
+            tools=definition["tools"],
+            name=definition["name"],
+        )
+
+    agents = {
+        definition["name"]: build_agent(definition)
+        for definition in (
+            FUNDAMENTAL_ANALYST_SUBAGENT,
+            TECHNICAL_ANALYST_SUBAGENT,
+            RISK_ANALYST_SUBAGENT,
+            SUMMARIZER_SUBAGENT,
+            EDITOR_SUBAGENT,
+        )
+    }
+
+    async def run_agent(name: str, task: str) -> str | None:
+        """Run one bounded specialist and contain failed outputs at this boundary."""
+        try:
+            result = await agents[name].ainvoke(
+                {"messages": [HumanMessage(content=task)]}
+            )
+            output = _content_as_text(result["messages"][-1].content)
+            if not _is_meaningful_stage_output(output):
+                logger.warning("%s returned an unusable stage result", name)
+                return None
+            return output
+        except Exception:
+            logger.exception("%s stage failed", name)
+            return None
+
+    def stage_result(key: str, output: str | None) -> dict[str, Any]:
+        """Keep invalid specialist output out of analysis and report state."""
+        if output is None:
+            return {"workflow_failure": True}
+        return {key: output}
+
+    def route_stage(state: AnalysisWorkflowState, next_stage: str) -> str:
+        return "workflow_failure" if state.get("workflow_failure", False) else next_stage
+
+    async def extract_request(state: AnalysisWorkflowState) -> dict[str, Any]:
+        request = _latest_user_request(state.get("messages", []))
+        explicit_company_ticker = _explicit_company_ticker(request)
+        if explicit_company_ticker is not None:
+            company_name, ticker = explicit_company_ticker
+            return {
+                "request": request,
+                "is_stock_request": True,
+                "company_name": company_name,
+                "ticker": ticker,
+                "invalid_response": "",
+            }
+
+        bare_ticker = _bare_ticker(request)
+        if bare_ticker is not None:
+            company_name, ticker = bare_ticker
+            return {
+                "request": request,
+                "is_stock_request": True,
+                "company_name": company_name,
+                "ticker": ticker,
+                "invalid_response": "",
+            }
+
+        try:
+            structured_model = workflow_model.with_structured_output(AnalysisRequest)
+            extracted = await structured_model.ainvoke(
+                [HumanMessage(content=EXTRACTION_PROMPT.format(request=request))]
+            )
+            analysis_request = (
+                extracted
+                if isinstance(extracted, AnalysisRequest)
+                else AnalysisRequest.model_validate(extracted)
+            )
+        except Exception:
+            logger.exception("Request extraction failed")
+            analysis_request = AnalysisRequest(
+                is_stock_request=False,
+                invalid_response=(
+                    "I could not identify a public company in that request. "
+                    "Please provide a company name or ticker for stock analysis."
+                ),
+            )
+
+        is_valid = bool(
+            analysis_request.is_stock_request
+            and analysis_request.company_name
+            and analysis_request.ticker
+        )
+        return {
+            "request": request,
+            "is_stock_request": is_valid,
+            "company_name": analysis_request.company_name or "",
+            "ticker": (analysis_request.ticker or "").upper(),
+            "invalid_response": analysis_request.invalid_response,
+        }
+
+    def route_request(state: AnalysisWorkflowState) -> str:
+        return "start_session" if state["is_stock_request"] else "invalid_response"
+
+    def start_session(state: AnalysisWorkflowState) -> dict[str, Any]:
+        start_new_analysis(state["company_name"], state["ticker"])
+        return {}
+
+    def company_context(state: AnalysisWorkflowState) -> str:
+        return (
+            f"{state['company_name']} ({state['ticker']})\n"
+            f"User request: {state['request']}"
+        )
+
+    async def fundamental(state: AnalysisWorkflowState) -> dict[str, Any]:
+        return stage_result(
+            "fundamental_analysis",
+            await run_agent(
+                "fundamental-analyst",
+                f"Perform a fundamental analysis for {company_context(state)}.",
+            ),
+        )
+
+    async def technical(state: AnalysisWorkflowState) -> dict[str, Any]:
+        return stage_result(
+            "technical_analysis",
+            await run_agent(
+                "technical-analyst",
+                f"Perform a technical analysis for {company_context(state)}.",
+            ),
+        )
+
+    async def risk(state: AnalysisWorkflowState) -> dict[str, Any]:
+        return stage_result(
+            "risk_analysis",
+            await run_agent(
+                "risk-analyst",
+                f"Perform a risk assessment for {company_context(state)}.",
+            ),
+        )
+
+    def synthesis_task(state: AnalysisWorkflowState, feedback: str = "") -> str:
+        refinement = f"\n\nEditor feedback to address:\n{feedback}" if feedback else ""
+        return (
+            f"Synthesize an investment report for {company_context(state)}.\n\n"
+            f"FUNDAMENTAL:\n{state['fundamental_analysis']}\n\n"
+            f"TECHNICAL:\n{state['technical_analysis']}\n\n"
+            f"RISK:\n{state['risk_analysis']}{refinement}"
+        )
+
+    async def summarize(state: AnalysisWorkflowState) -> dict[str, Any]:
+        report = await run_agent("summarizer", synthesis_task(state))
+        return stage_result("report", report if report is not None and _is_valid_report(report) else None)
+
+    async def edit(state: AnalysisWorkflowState) -> dict[str, Any]:
+        feedback = await run_agent(
+            "editor",
+            f"Review this report for {company_context(state)}:\n\n{state['report']}",
+        )
+        return stage_result("editorial_feedback", feedback)
+
+    def route_editor(state: AnalysisWorkflowState) -> str:
+        if state.get("workflow_failure", False):
+            return "workflow_failure"
+        status = _editor_status(state["editorial_feedback"])
+        if status == "approved":
+            return "append_sources"
+        if status == "needs_refinement":
+            return "refine"
+        logger.warning("Editor returned an ambiguous or invalid status")
+        return "workflow_failure"
+
+    async def refine(state: AnalysisWorkflowState) -> dict[str, Any]:
+        report = await run_agent(
+            "summarizer", synthesis_task(state, state["editorial_feedback"])
+        )
+        return stage_result(
+            "report", report if report is not None and _is_valid_report(report) else None
+        )
+
+    def append_sources(state: AnalysisWorkflowState) -> dict[str, Any]:
+        if not _is_valid_report(state.get("report", "")):
+            logger.warning("Refusing to retrieve sources for an invalid report")
+            return workflow_failure(state)
+        final_response = f"{state['report']}\n\n---\n\n{get_analysis_sources()}"
+        return {"messages": [AIMessage(content=final_response)]}
+
+    def workflow_failure(_: AnalysisWorkflowState) -> dict[str, Any]:
+        """Return a stable message without exposing provider or tool implementation errors."""
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "I couldn't complete this stock analysis safely. "
+                        "Please try again shortly."
+                    )
+                )
+            ]
+        }
+
+    def invalid_response(state: AnalysisWorkflowState) -> dict[str, Any]:
+        return {"messages": [AIMessage(content=state["invalid_response"])]}
+
+    graph = StateGraph(AnalysisWorkflowState)
+    graph.add_node("extract_request", extract_request)
+    graph.add_node("start_session", start_session)
+    graph.add_node("fundamental", fundamental)
+    graph.add_node("technical", technical)
+    graph.add_node("risk", risk)
+    graph.add_node("summarize", summarize)
+    graph.add_node("edit", edit)
+    graph.add_node("refine", refine)
+    graph.add_node("append_sources", append_sources)
+    graph.add_node("invalid_response", invalid_response)
+    graph.add_node("workflow_failure", workflow_failure)  # type: ignore[arg-type]
+    graph.add_edge(START, "extract_request")
+    graph.add_conditional_edges("extract_request", route_request)
+    graph.add_edge("start_session", "fundamental")
+    graph.add_conditional_edges(
+        "fundamental", lambda state: route_stage(state, "technical")
     )
-
-    logger.info(
-        f"Main orchestrator: {config.default_model} (max_tokens={config.max_tokens})"
+    graph.add_conditional_edges("technical", lambda state: route_stage(state, "risk"))
+    graph.add_conditional_edges("risk", lambda state: route_stage(state, "summarize"))
+    graph.add_conditional_edges("summarize", lambda state: route_stage(state, "edit"))
+    graph.add_conditional_edges("edit", route_editor)
+    graph.add_conditional_edges(
+        "refine", lambda state: route_stage(state, "append_sources")
     )
-    logger.info(
-        f"Subagents: {config.subagent_model} (max_tokens={config.subagent_max_tokens})"
-    )
+    graph.add_edge("append_sources", END)
+    graph.add_edge("invalid_response", END)
+    graph.add_edge("workflow_failure", END)
 
-    # Add the subagent model to each subagent definition
-    subagents_with_model = [
-        {**FUNDAMENTAL_ANALYST_SUBAGENT, "model": subagent_model},
-        {**TECHNICAL_ANALYST_SUBAGENT, "model": subagent_model},
-        {**RISK_ANALYST_SUBAGENT, "model": subagent_model},
-        {**SUMMARIZER_SUBAGENT, "model": subagent_model},
-        {**EDITOR_SUBAGENT, "model": subagent_model},
-    ]
-
-    # Create the main orchestrator agent with specialist subagents
-    agent = create_deep_agent(
-        model=main_model,
-        system_prompt=ORCHESTRATOR_SYSTEM_PROMPT,
-        tools=[
-            start_new_analysis,  # Initialize source tracking
-            internet_search,  # Web search capability
-            get_analysis_sources,  # Retrieve tracked sources at end
-        ],
-        subagents=subagents_with_model,
-    )
-
-    logger.info("Stock analysis agent created successfully")
-
-    return agent
+    compiled_graph = graph.compile()
+    if enable_tracing:
+        return configure_langfuse_tracing(compiled_graph, config)
+    return compiled_graph
 
 
 # Entry point for LangGraph (referenced in langgraph.json)

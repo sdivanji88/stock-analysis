@@ -12,6 +12,7 @@ and the singleton pattern, which are the key behaviors this module provides.
 """
 
 import os
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -61,14 +62,15 @@ def full_env_vars(valid_env_vars: dict[str, str]) -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
-def reset_config_singleton() -> None:
+def reset_config_singleton(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Automatically reset the config singleton before each test.
+    Reset configuration and isolate tests from the repository's local .env file.
 
-    This ensures test isolation by preventing configuration state from leaking
-    between tests. Without this, tests that call get_config() could affect
-    subsequent tests.
+    Pydantic resolves Config's relative env_file from the current directory, so
+    moving to pytest's empty temporary directory makes patch.dict environments
+    the sole configuration source for each test.
     """
+    monkeypatch.chdir(tmp_path)
     reset_config()
 
 
@@ -98,7 +100,7 @@ class TestConfigurationLoading:
 
             # Optional fields should use defaults
             assert config.default_model == "claude-3-5-sonnet-20241022"
-            assert config.max_tokens == 4096
+            assert config.max_tokens == 8192
             assert config.temperature == 0.7
             assert config.max_iterations == 10
             assert config.timeout_seconds == 300
@@ -223,6 +225,136 @@ class TestAPIKeyValidation:
             with pytest.raises(ValidationError) as exc_info:
                 Config()
             assert "tavily_api_key" in str(exc_info.value).lower()
+
+    def test_ollama_does_not_require_anthropic_credentials(self) -> None:
+        """Local models should work without provisioning an Anthropic API key."""
+        environment = {
+            "LLM_PROVIDER": "ollama",
+            "DEFAULT_MODEL": "llama3.2:3b",
+            "SUBAGENT_MODEL": "llama3.2:3b",
+            "TAVILY_API_KEY": "tvly-valid-key",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            config = Config()
+
+        assert config.llm_provider == "ollama"
+        assert config.anthropic_api_key is None
+        assert config.ollama_base_url == "http://localhost:11434"
+
+    def test_anthropic_requires_credentials_only_when_selected(self) -> None:
+        """Anthropic startup errors should name the provider-specific requirement."""
+        environment = {
+            "LLM_PROVIDER": "anthropic",
+            "TAVILY_API_KEY": "tvly-valid-key",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            with pytest.raises(ValidationError, match="LLM_PROVIDER is anthropic"):
+                Config()
+
+    def test_invalid_llm_provider_is_rejected(self, valid_env_vars: dict[str, str]) -> None:
+        """Only implemented model providers are valid configuration values."""
+        with patch.dict(
+            os.environ,
+            {**valid_env_vars, "LLM_PROVIDER": "unsupported"},
+            clear=True,
+        ):
+            with pytest.raises(ValidationError, match="llm_provider"):
+                Config()
+
+    def test_langfuse_is_disabled_without_credentials(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """Observability remains opt-in when no Langfuse project is configured."""
+        with patch.dict(os.environ, valid_env_vars, clear=True):
+            config = Config()
+
+        assert config.langfuse_enabled is False
+
+    def test_langfuse_requires_complete_credentials(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """Partial Langfuse configuration must not silently disable tracing."""
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            with pytest.raises(ValidationError, match="must either all be set"):
+                Config()
+
+    def test_langfuse_enables_with_valid_credentials(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """A complete Langfuse configuration enables tracing."""
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+            "LANGFUSE_SECRET_KEY": "sk-lf-test",
+            "LANGFUSE_BASE_URL": "https://us.cloud.langfuse.com/",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            config = Config()
+
+        assert config.langfuse_enabled is True
+        assert config.langfuse_base_url == "https://us.cloud.langfuse.com"
+
+    def test_langfuse_rejects_invalid_base_url(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """Langfuse endpoints must include an HTTPS scheme and host."""
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+            "LANGFUSE_SECRET_KEY": "sk-lf-test",
+            "LANGFUSE_BASE_URL": "langfuse.internal",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            with pytest.raises(ValidationError, match="HTTPS URL"):
+                Config()
+
+    def test_langfuse_rejects_unencrypted_base_url(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """Tracing credentials must not be sent over HTTP to non-loopback hosts."""
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+            "LANGFUSE_SECRET_KEY": "sk-lf-test",
+            "LANGFUSE_BASE_URL": "http://langfuse.internal",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            with pytest.raises(ValidationError, match="HTTPS URL"):
+                Config()
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ],
+    )
+    def test_langfuse_allows_unencrypted_loopback_base_url(
+        self, valid_env_vars: dict[str, str], base_url: str
+    ) -> None:
+        """Local Langfuse deployments may use HTTP without exposing credentials."""
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+            "LANGFUSE_SECRET_KEY": "sk-lf-test",
+            "LANGFUSE_BASE_URL": base_url,
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            config = Config()
+
+        assert config.langfuse_base_url == base_url
 
 
 class TestTemperatureValidation:
@@ -513,7 +645,7 @@ class TestConfigReset:
         # Load config with initial env vars
         with patch.dict(os.environ, valid_env_vars, clear=True):
             config1 = get_config()
-            assert config1.max_tokens == 4096  # Default value
+            assert config1.max_tokens == 8192  # Default value
 
         # Reset and load with different env vars
         reset_config()

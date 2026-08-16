@@ -62,5 +62,7 @@ Thumbs.db
 .langgraph/
 .langgraph_api/
 
-#Claude
-.claude/
+# Claude local state, while retaining the checked-in role prompts.
+.claude/*
+!.claude/agents/
+!.claude/agents/*.md

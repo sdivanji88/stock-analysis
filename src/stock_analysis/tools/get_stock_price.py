@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from stock_analysis.utils.cache import get_cache
+from stock_analysis.utils.cache import ToolCache
 
 logger = logging.getLogger(__name__)
 
@@ -110,10 +110,10 @@ class StockPriceTool:
     """
 
     def __init__(self) -> None:
-        """Initialize the stock price tool."""
+        """Initialize the stock price tool and its analysis-scoped cache."""
         # Note: yfinance will be imported here when needed
         # This allows the module to load even if yfinance isn't installed
-        pass
+        self._cache = ToolCache()
 
     async def get_stock_data(self, ticker: str) -> Optional[StockData]:
         """
@@ -136,8 +136,7 @@ class StockPriceTool:
         ticker = ticker.strip().upper()
 
         # Check cache first
-        cache = get_cache()
-        cached_data = cache.get("get_stock_data", ticker=ticker)
+        cached_data = self._cache.get("get_stock_data", ticker=ticker)
         if cached_data is not None:
             logger.info(f"Using cached stock data for {ticker}")
             return cached_data
@@ -218,7 +217,7 @@ class StockPriceTool:
             )
 
             # Cache the result
-            cache.set("get_stock_data", stock_data, ticker=ticker)
+            self._cache.set("get_stock_data", stock_data, ticker=ticker)
 
             return stock_data
 

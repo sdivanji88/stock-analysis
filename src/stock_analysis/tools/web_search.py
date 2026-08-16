@@ -16,7 +16,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from stock_analysis.models import Source
-from stock_analysis.utils.cache import get_cache
+from stock_analysis.utils.cache import ToolCache
 from stock_analysis.utils.config import get_config
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,7 @@ class WebSearchTool:
         self.api_key = self.config.tavily_api_key
         self.base_url = "https://api.tavily.com/search"
         self.timeout = self.config.timeout_seconds
+        self._cache = ToolCache()
 
     async def search(
         self,
@@ -91,8 +92,7 @@ class WebSearchTool:
             return []
 
         # Check cache first
-        cache = get_cache()
-        cached_result = cache.get(
+        cached_result = self._cache.get(
             "web_search",
             query=query,
             max_results=max_results,
@@ -138,7 +138,7 @@ class WebSearchTool:
 
                 # Cache results before returning
                 final_results = sources[:max_results]
-                cache.set(
+                self._cache.set(
                     "web_search",
                     final_results,
                     query=query,

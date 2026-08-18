@@ -42,3 +42,16 @@ def configure_langfuse_tracing(runnable: Any, config: Config) -> Any:
             "tags": [TRACE_TAG],
         }
     )
+
+
+def shutdown_langfuse_tracing(config: Config) -> None:
+    """Flush and stop Langfuse's background exporter before process exit."""
+    if not config.langfuse_enabled:
+        return
+
+    from langfuse import get_client
+
+    try:
+        get_client().shutdown()
+    except Exception:
+        logger.exception("Langfuse tracing shutdown failed.")

@@ -72,6 +72,12 @@ class Config(BaseSettings):
         default="http://localhost:11434",
         description="Base URL of the Ollama server when LLM_PROVIDER is ollama",
     )
+    ollama_num_ctx: int = Field(
+        default=8192,
+        ge=512,
+        le=200000,
+        description="Context window reserved for Ollama model requests",
+    )
 
     # Model Configuration
     default_model: str = Field(

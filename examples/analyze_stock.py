@@ -16,6 +16,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from stock_analysis.orchestrator import stock_analysis
+from stock_analysis.utils.config import get_config
+from stock_analysis.utils.langfuse_tracing import shutdown_langfuse_tracing
 
 
 async def analyze_stock(query: str) -> None:
@@ -26,7 +28,7 @@ async def analyze_stock(query: str) -> None:
         query: User query about a stock (e.g., "Should I invest in Tesla?")
     """
     print(f"\n{'='*80}")
-    print(f"STOCK ANALYSIS REQUEST")
+    print("STOCK ANALYSIS REQUEST")
     print(f"{'='*80}")
     print(f"Query: {query}\n")
 
@@ -40,7 +42,7 @@ async def analyze_stock(query: str) -> None:
         final_message = result["messages"][-1]
 
         print(f"\n{'='*80}")
-        print(f"ANALYSIS RESULT")
+        print("ANALYSIS RESULT")
         print(f"{'='*80}\n")
         print(final_message.content)
         print(f"\n{'='*80}\n")
@@ -53,8 +55,11 @@ async def analyze_stock(query: str) -> None:
 async def main():
     """Run example stock analyses."""
 
-    # Example 1: Tesla analysis
-    await analyze_stock("Should I invest in Tesla (TSLA)?")
+    try:
+        # Example 1: Tesla analysis
+        await analyze_stock("Should I invest in Tesla (TSLA)?")
+    finally:
+        shutdown_langfuse_tracing(get_config())
 
     # Uncomment to run more examples:
 

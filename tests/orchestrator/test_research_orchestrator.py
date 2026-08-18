@@ -194,6 +194,19 @@ def test_injected_agent_factory_receives_each_specialist_definition() -> None:
     assert all(supplied_model is model for _, supplied_model in captured)
 
 
+@pytest.mark.parametrize(
+    "definition",
+    [
+        FUNDAMENTAL_ANALYST_SUBAGENT,
+        TECHNICAL_ANALYST_SUBAGENT,
+        RISK_ANALYST_SUBAGENT,
+    ],
+)
+def test_research_agent_citation_examples_use_http_urls(definition: dict[str, Any]) -> None:
+    """Prompt examples match the HTTP(S) evidence required for report delivery."""
+    assert "https://" in definition["system_prompt"]
+
+
 def test_valid_happy_report_with_strong_recommendation_appends_sources() -> None:
     """A substantive standalone strong recommendation permits source delivery."""
     calls: list[tuple[str, str]] = []
@@ -424,6 +437,23 @@ def test_generic_task_fallback_stops_at_its_stage_without_sources() -> None:
     assert result["messages"][-1].content == (
         "I couldn't complete this stock analysis safely. Please try again shortly."
     )
+
+
+def test_heading_only_stage_output_stops_at_its_stage_without_sources() -> None:
+    """A truncated heading cannot reach synthesis or source delivery."""
+    calls: list[tuple[str, str]] = []
+    outputs = _workflow_outputs()
+    outputs["technical-analyst"] = "**TECHNICAL**"
+    graph = _create_graph(calls, outputs)
+
+    with patch(
+        "stock_analysis.orchestrator.research_orchestrator.get_analysis_sources"
+    ) as sources:
+        result = _run(graph)
+
+    assert [name for name, _ in calls] == ["fundamental-analyst", "technical-analyst"]
+    sources.assert_not_called()
+    assert result["messages"][-1].content.startswith("I couldn't complete")
 
 
 def test_stage_exception_is_safe_and_stops_downstream_workflow() -> None:

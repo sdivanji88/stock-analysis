@@ -30,4 +30,5 @@ def create_chat_model(config: Config, model_name: str, max_tokens: int) -> BaseC
         base_url=config.ollama_base_url,
         temperature=config.temperature,
         num_predict=max_tokens,
+        num_ctx=config.ollama_num_ctx,
     )

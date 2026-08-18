@@ -241,6 +241,20 @@ class TestAPIKeyValidation:
         assert config.llm_provider == "ollama"
         assert config.anthropic_api_key is None
         assert config.ollama_base_url == "http://localhost:11434"
+        assert config.ollama_num_ctx == 8192
+
+    def test_ollama_context_window_is_configurable(self) -> None:
+        """Local models receive an explicit context budget independent of output tokens."""
+        environment = {
+            "LLM_PROVIDER": "ollama",
+            "TAVILY_API_KEY": "tvly-valid-key",
+            "OLLAMA_NUM_CTX": "16384",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            config = Config()
+
+        assert config.ollama_num_ctx == 16384
 
     def test_anthropic_requires_credentials_only_when_selected(self) -> None:
         """Anthropic startup errors should name the provider-specific requirement."""

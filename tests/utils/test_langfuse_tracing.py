@@ -7,6 +7,7 @@ from stock_analysis.utils.langfuse_tracing import (
     TRACE_NAME,
     TRACE_TAG,
     configure_langfuse_tracing,
+    shutdown_langfuse_tracing,
 )
 
 
@@ -60,3 +61,35 @@ def test_enabled_tracing_configures_root_langgraph_run() -> None:
             "tags": [TRACE_TAG],
         }
     )
+
+
+def test_shutdown_flushes_enabled_tracing() -> None:
+    """A short-lived process stops the background exporter after its final run."""
+    config = Config(
+        anthropic_api_key="sk-ant-test-key",
+        tavily_api_key="tvly-test-key",
+        langfuse_public_key="pk-lf-test",
+        langfuse_secret_key="sk-lf-test",
+        langfuse_base_url="https://cloud.langfuse.com",
+    )
+
+    with patch("langfuse.get_client") as get_client:
+        shutdown_langfuse_tracing(config)
+
+    get_client.return_value.shutdown.assert_called_once_with()
+
+
+def test_shutdown_skips_disabled_tracing() -> None:
+    """Disabled tracing must not initialize a client merely to exit."""
+    config = Config(
+        anthropic_api_key="sk-ant-test-key",
+        tavily_api_key="tvly-test-key",
+        langfuse_public_key=None,
+        langfuse_secret_key=None,
+        langfuse_base_url=None,
+    )
+
+    with patch("langfuse.get_client") as get_client:
+        shutdown_langfuse_tracing(config)
+
+    get_client.assert_not_called()

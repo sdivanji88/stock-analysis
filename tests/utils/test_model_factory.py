@@ -31,6 +31,7 @@ def test_creates_ollama_model_with_local_base_url() -> None:
         llm_provider="ollama",
         tavily_api_key="tvly-test-key",
         ollama_base_url="http://ollama.internal:11434",
+        ollama_num_ctx=16384,
     )
 
     with patch("stock_analysis.utils.model_factory.ChatOllama") as chat_ollama:
@@ -41,4 +42,5 @@ def test_creates_ollama_model_with_local_base_url() -> None:
         base_url="http://ollama.internal:11434",
         temperature=0.7,
         num_predict=512,
+        num_ctx=16384,
     )

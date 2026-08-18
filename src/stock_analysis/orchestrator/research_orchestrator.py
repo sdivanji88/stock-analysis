@@ -251,10 +251,10 @@ Analyze: Valuation (P/E, PEG, Price/Book, Price/Sales vs peers), Financial Healt
 
 **CITATIONS (CRITICAL):**
 Every specific metric MUST include source URL inline:
-- Format: "P/E of 34.7 (Yahoo Finance: finance.yahoo.com/quote/MSFT)"
-- Format: "Revenue growth 15.6% (Q1 2025 10-Q: sec.gov/Archives/...)"
+- Format: "P/E of 34.7 (Yahoo Finance: https://finance.yahoo.com/quote/MSFT)"
+- Format: "Revenue growth 15.6% (Q1 2025 10-Q: https://sec.gov/Archives/...)"
 - NEVER use vague references like "latest 10-Q" or "Yahoo Finance" without URLs
-- For tool-retrieved data, include the tool name: "Price $487.71 (get_stock_fundamentals: finance.yahoo.com/quote/MSFT)"
+- For tool-retrieved data, include the tool name: "Price $487.71 (get_stock_fundamentals: https://finance.yahoo.com/quote/MSFT)"
 
 Return BRIEF summary, max 250 words.
 
@@ -301,10 +301,10 @@ Analyze: Price Trends (uptrend/downtrend, 52-week range), Technical Indicators (
 
 **CITATIONS (CRITICAL):**
 Every specific metric MUST include source URL inline:
-- Format: "RSI 51.47 (Yahoo Finance: finance.yahoo.com/quote/MSFT)"
-- Format: "Support $480 (50-day MA, TradingView: tradingview.com/symbols/MSFT)"
+- Format: "RSI 51.47 (Yahoo Finance: https://finance.yahoo.com/quote/MSFT)"
+- Format: "Support $480 (50-day MA, TradingView: https://tradingview.com/symbols/MSFT)"
 - NEVER use vague references like "Yahoo Finance" or "latest 10-Q" without exact URLs
-- For SEC filings, always include full URL: "(Q4 2024 10-Q: sec.gov/Archives/edgar/data/.../msft-20241231.htm)"
+- For SEC filings, always include full URL: "(Q4 2024 10-Q: https://sec.gov/Archives/edgar/data/.../msft-20241231.htm)"
 
 Return BRIEF summary, max 250 words.
 
@@ -350,8 +350,8 @@ Call internet_search() 2-3 times for regulatory risks, litigation, competitive t
 
 **CITATIONS (CRITICAL):**
 Every risk statement MUST include source URL inline:
-- Format: "FTC investigation Nov 2024 (NYT: nytimes.com/2024/11/.../ftc-microsoft.html)"
-- Format: "Debt/equity 0.33 (Yahoo Finance: finance.yahoo.com/quote/MSFT/key-statistics)"
+- Format: "FTC investigation Nov 2024 (NYT: https://nytimes.com/2024/11/.../ftc-microsoft.html)"
+- Format: "Debt/equity 0.33 (Yahoo Finance: https://finance.yahoo.com/quote/MSFT/key-statistics)"
 - NEVER use vague references like "NYT" or "Yahoo Finance" without exact URLs
 - For regulatory news, always cite specific article URLs from search results
 
@@ -567,9 +567,13 @@ def _editor_status(feedback: str) -> Literal["approved", "needs_refinement"] | N
 
 
 def _is_meaningful_stage_output(output: str) -> bool:
-    """Reject empty and known generic agent fallbacks at the workflow boundary."""
+    """Reject empty, generic, and heading-only agent output at the workflow boundary."""
     normalized = " ".join(output.split()).casefold()
-    return bool(normalized) and "please provide a task or question" not in normalized
+    word_count = len(re.findall(r"\b[\w'-]+\b", normalized))
+    return (
+        word_count >= 2
+        and "please provide a task or question" not in normalized
+    )
 
 
 def _has_standalone_recommendation(report: str) -> bool:

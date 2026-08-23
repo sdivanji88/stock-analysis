@@ -7,6 +7,7 @@ risk, synthesis, and editorial concerns.
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
@@ -142,26 +143,37 @@ async def get_sec_filings(ticker: str, filing_types: list[str] | None = None) ->
     try:
         logger.info(f"TOOL CALLED: get_sec_filings(ticker='{ticker}', filing_types={filing_types})")
 
-        filings = await filing_tool_instance.get_recent_filings(
+        retrieval = await filing_tool_instance.get_recent_filings(
             ticker=ticker,
             filing_types=filing_types or ["10-K", "10-Q"],
             max_results=2,
         )
 
-        if not filings:
-            return f"No SEC filings found for {ticker}"
+        if not retrieval.sources:
+            detail = " ".join(retrieval.failures) or "No matching official SEC metadata."
+            return f"## SEC Filings for {ticker}\n\nNo results. {detail}"
 
         # Track all filing sources
-        source_tracker.register_sources(filings)
-        logger.info(f"Tracked {len(filings)} SEC filing sources")
+        source_tracker.register_sources(retrieval.sources)
+        logger.info("Tracked %d SEC filing sources", len(retrieval.sources))
 
         # Format filings
         result = f"## SEC Filings for {ticker}\n\n"
-        for i, filing in enumerate(filings, 1):
+        if retrieval.failures:
+            result += "### Retrieval notes\n"
+            result += "\n".join(f"- {failure}" for failure in retrieval.failures)
+            result += "\n\n"
+        for i, filing in enumerate(retrieval.sources, 1):
             result += f"### {i}. {filing.title}\n"
             result += f"**URL**: {filing.url}\n"
+            result += f"**Form**: {filing.form}\n"
+            result += f"**Filed**: {filing.filed_date}\n"
+            result += f"**Period end**: {filing.period_end}\n"
+            result += f"**CIK**: {filing.cik}\n"
+            result += f"**Accession**: {filing.accession_number}\n"
+            result += f"**Primary document**: {filing.primary_document}\n"
             if filing.summary:
-                result += f"\n{filing.summary[:1000]}...\n\n"
+                result += f"\n{filing.summary}\n\n"
 
         return result
     except Exception as e:
@@ -466,6 +478,14 @@ Approve if score >= 4.0.
     "tools": [],  # Editor doesn't need tools, just reviews provided content
 }
 
+SUBAGENT_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    FUNDAMENTAL_ANALYST_SUBAGENT,
+    TECHNICAL_ANALYST_SUBAGENT,
+    RISK_ANALYST_SUBAGENT,
+    SUMMARIZER_SUBAGENT,
+    EDITOR_SUBAGENT,
+)
+
 
 class AnalysisRequest(BaseModel):
     """The bounded decision needed before the deterministic workflow can start."""
@@ -675,6 +695,7 @@ def create_stock_analysis_graph(
     model: Any | None = None,
     agent_factory: Any | None = None,
     enable_tracing: bool = True,
+    prompt_overrides: Mapping[str, str] | None = None,
 ) -> Any:
     """
     Create a deterministic LangGraph stock-analysis workflow.
@@ -683,6 +704,15 @@ def create_stock_analysis_graph(
     ordering, source delivery, and the one-refinement limit so local models cannot
     terminate the workflow after an otherwise successful step.
     """
+    known_agent_names = {definition["name"] for definition in SUBAGENT_DEFINITIONS}
+    overrides = dict(prompt_overrides or {})
+    unknown_agent_names = set(overrides) - known_agent_names
+    if unknown_agent_names:
+        unknown_names = ", ".join(sorted(unknown_agent_names))
+        raise ValueError(f"Unknown prompt override agent name(s): {unknown_names}")
+    if any(not isinstance(prompt, str) or not prompt.strip() for prompt in overrides.values()):
+        raise ValueError("Prompt overrides must be non-empty strings.")
+
     logger.info("Creating deterministic stock analysis workflow")
     workflow_model = model or create_chat_model(
         config, config.subagent_model, config.subagent_max_tokens
@@ -698,15 +728,15 @@ def create_stock_analysis_graph(
             name=definition["name"],
         )
 
+    agent_definitions = tuple(
+        {
+            **definition,
+            "system_prompt": overrides.get(definition["name"], definition["system_prompt"]),
+        }
+        for definition in SUBAGENT_DEFINITIONS
+    )
     agents = {
-        definition["name"]: build_agent(definition)
-        for definition in (
-            FUNDAMENTAL_ANALYST_SUBAGENT,
-            TECHNICAL_ANALYST_SUBAGENT,
-            RISK_ANALYST_SUBAGENT,
-            SUMMARIZER_SUBAGENT,
-            EDITOR_SUBAGENT,
-        )
+        definition["name"]: build_agent(definition) for definition in agent_definitions
     }
 
     async def run_agent(name: str, task: str) -> str | None:

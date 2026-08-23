@@ -9,12 +9,14 @@ on structured data (status, agent_type) while preserving rich natural language c
 agent-to-agent communication and final output generation.
 """
 
-from datetime import datetime
+import re
+from datetime import date, datetime
 from enum import Enum
 from typing import Any, Optional
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class AgentType(str, Enum):
@@ -75,6 +77,98 @@ class Source(BaseModel):
         default=None,
         description="Brief summary of the source content",
     )
+    form: str | None = Field(
+        default=None, description="SEC form when this source is an SEC filing"
+    )
+    filed_date: str | None = Field(
+        default=None, description="SEC filing date in ISO-8601 date form"
+    )
+    period_end: str | None = Field(
+        default=None, description="SEC report period end in ISO-8601 date form"
+    )
+    cik: str | None = Field(
+        default=None, description="Zero-padded SEC Central Index Key"
+    )
+    accession_number: str | None = Field(
+        default=None, description="SEC accession number"
+    )
+    primary_document: str | None = Field(
+        default=None, description="Primary document filename from SEC submissions metadata"
+    )
+
+    @field_validator("cik")
+    @classmethod
+    def validate_cik(cls, value: str | None) -> str | None:
+        """Normalize SEC CIKs so citations and provenance use one stable identity."""
+        if value is None:
+            return None
+        digits = value.strip()
+        if not digits.isdigit() or len(digits) > 10:
+            raise ValueError("cik must contain at most ten digits")
+        return digits.zfill(10)
+
+    @model_validator(mode="after")
+    def validate_sec_filing_provenance(self) -> "Source":
+        """Require SEC filing citations to be self-consistent and safe to fetch."""
+        if self.source_type != "sec_filing":
+            return self
+        metadata = (
+            self.form,
+            self.filed_date,
+            self.period_end,
+            self.cik,
+            self.accession_number,
+            self.primary_document,
+        )
+        # Search discovery cannot establish an authoritative filing. Only the EDGAR
+        # metadata boundary may create a source with this type.
+        if any(value is None for value in metadata):
+            raise ValueError("SEC filing sources require complete provenance metadata")
+        form = self.form
+        filed_date = self.filed_date
+        period_end = self.period_end
+        cik = self.cik
+        accession_number = self.accession_number
+        primary_document = self.primary_document
+        assert isinstance(form, str)
+        assert isinstance(filed_date, str)
+        assert isinstance(period_end, str)
+        assert isinstance(cik, str)
+        assert isinstance(accession_number, str)
+        assert isinstance(primary_document, str)
+        if not re.fullmatch(r"\d{10}", cik) or int(cik) < 1:
+            raise ValueError("SEC filing cik must be a nonzero ten-digit identifier")
+        if form not in {"10-K", "10-K/A", "10-Q", "10-Q/A"}:
+            raise ValueError("SEC filing form must be 10-K, 10-K/A, 10-Q, or 10-Q/A")
+        for value, label in ((filed_date, "filed_date"), (period_end, "period_end")):
+            try:
+                date.fromisoformat(value)
+            except ValueError as error:
+                raise ValueError(f"{label} must be an ISO date") from error
+        if not re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession_number):
+            raise ValueError("SEC accession number has an invalid shape")
+        decoded_document = unquote(primary_document)
+        if (
+            decoded_document != primary_document
+            or not decoded_document
+            or decoded_document in {".", ".."}
+            or any(marker in decoded_document for marker in ("/", "\\", "?", "#"))
+        ):
+            raise ValueError("primary_document must be a safe filename basename")
+        parsed = urlsplit(self.url)
+        accession_digits = accession_number.replace("-", "")
+        expected_path = (
+            f"/Archives/edgar/data/{int(cik)}/{accession_digits}/{primary_document}"
+        )
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc != "www.sec.gov"
+            or parsed.path != expected_path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("SEC filing URL must be the canonical SEC Archives URL")
+        return self
 
     @field_validator("relevance_score")
     @classmethod

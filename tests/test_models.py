@@ -160,6 +160,49 @@ class TestSource:
         assert source.relevance_score == 0.85
         assert source.summary == "A detailed analysis of the stock market trends."
 
+    def test_sec_filing_requires_complete_canonical_provenance(self) -> None:
+        """A filing label is reserved for metadata selected by the EDGAR boundary."""
+        with pytest.raises(ValidationError, match="complete provenance"):
+            Source(
+                title="Search result",
+                url="https://www.sec.gov/Archives/edgar/data/320193/document.htm",
+                source_type="sec_filing",
+            )
+
+    def test_sec_filing_accepts_complete_canonical_provenance(self) -> None:
+        """Complete SEC metadata and the citation URL identify one filing."""
+        source = Source(
+            title="Apple 10-K",
+            url=(
+                "https://www.sec.gov/Archives/edgar/data/320193/"
+                "000032019324000123/aapl-20240928.htm"
+            ),
+            source_type="sec_filing",
+            form="10-K",
+            filed_date="2024-11-01",
+            period_end="2024-09-28",
+            cik="320193",
+            accession_number="0000320193-24-000123",
+            primary_document="aapl-20240928.htm",
+        )
+
+        assert source.cik == "0000320193"
+
+    def test_sec_filing_rejects_provenance_with_a_noncanonical_url(self) -> None:
+        """Matching-looking metadata cannot authorize an arbitrary search result."""
+        with pytest.raises(ValidationError, match="canonical SEC Archives URL"):
+            Source(
+                title="Apple 10-K",
+                url="https://search.example.com/aapl-20240928.htm",
+                source_type="sec_filing",
+                form="10-K",
+                filed_date="2024-11-01",
+                period_end="2024-09-28",
+                cik="320193",
+                accession_number="0000320193-24-000123",
+                primary_document="aapl-20240928.htm",
+            )
+
     def test_relevance_score_valid_range(self) -> None:
         """Test that relevance_score accepts values in valid range [0.0, 1.0]."""
         source_0 = Source(
@@ -744,7 +787,7 @@ class TestModelSerialization:
         original = Source(
             title="Test Source",
             url="https://example.com",
-            source_type="sec_filing",
+            source_type="web",
             authors=["Author A"],
             relevance_score=0.75,
         )

@@ -1,7 +1,7 @@
 """Tests for analyze_financial_statement.py.
 
 This test suite verifies the FinancialStatementTool's ability to:
-- Retrieve SEC filings (10-K, 10-Q, S-1, etc.) via web search
+- Retrieve SEC filings selected through official metadata
 - Fetch and parse HTML content from SEC filings
 - Extract and parse PDF content from SEC filings
 - Extract filing periods from titles
@@ -12,7 +12,7 @@ This test suite verifies the FinancialStatementTool's ability to:
 
 Design rationale: These tests focus on behavior (what the tool promises to do)
 rather than implementation details. Mocks are used for external dependencies
-(httpx, pypdf, web search) to isolate the unit under test.
+(httpx, pypdf, and EDGAR metadata) to isolate the unit under test.
 """
 
 from typing import Any
@@ -21,11 +21,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 import pytest
 
-from stock_analysis.models import Source
 from stock_analysis.tools.analyze_financial_statement import (
     FilingDocument,
+    FilingRetrievalResult,
     FinancialStatementTool,
 )
+from stock_analysis.tools.sec_edgar import SecFilingLookup, SecFilingSelection
 
 # Fixtures
 
@@ -43,56 +44,39 @@ def mock_config() -> Any:
 
 
 @pytest.fixture
-def mock_web_search() -> Any:
-    """Create a mock WebSearchTool for testing.
-
-    This fixture mocks the web search dependency used to find SEC filings,
-    allowing us to test the financial statement tool in isolation.
-    """
-    mock_search = AsyncMock()
-    return mock_search
-
-
-@pytest.fixture
-def financial_statement_tool(mock_config: Any, mock_web_search: Any) -> FinancialStatementTool:
+def financial_statement_tool(mock_config: Any) -> FinancialStatementTool:
     """Create a FinancialStatementTool instance with mocked dependencies.
 
     This fixture provides a tool instance ready for testing, with
-    configuration and web search dependencies already satisfied.
+    configuration and an isolated EDGAR client boundary.
     """
     with patch("stock_analysis.tools.analyze_financial_statement.get_config", return_value=mock_config):
-        with patch("stock_analysis.tools.analyze_financial_statement.WebSearchTool", return_value=mock_web_search):
-            tool = FinancialStatementTool()
+        tool = FinancialStatementTool()
+    tool._is_canonical_archives_url = lambda _: True
     return tool
 
 
-@pytest.fixture
-def sample_sec_filing_sources() -> list[Source]:
-    """Create sample SEC filing sources from web search.
-
-    This represents typical search results from looking for SEC filings,
-    including both HTML and PDF formats.
-    """
-    return [
-        Source(
-            title="Tesla Inc. - 10-K Annual Report - Q4 2024",
-            url="https://www.sec.gov/Archives/edgar/data/1318605/0001628280-24-00001.htm",
-            source_type="web",
-            relevance_score=0.98,
+def selected_filing(
+    *,
+    form: str = "10-K",
+    filed_date: str = "2025-02-01",
+    accession_number: str = "0000320193-25-000045",
+    primary_document: str = "aapl.htm",
+) -> SecFilingSelection:
+    """Create an official-metadata selection with a canonical Archives URL."""
+    return SecFilingSelection(
+        ticker="AAPL",
+        form=form,
+        filed_date=filed_date,
+        period_end="2024-12-28",
+        cik="0000320193",
+        accession_number=accession_number,
+        primary_document=primary_document,
+        url=(
+            "https://www.sec.gov/Archives/edgar/data/320193/"
+            f"{accession_number.replace('-', '')}/{primary_document}"
         ),
-        Source(
-            title="Tesla Inc. - 10-Q Quarterly Report - Q3 2024",
-            url="https://www.sec.gov/Archives/edgar/data/1318605/0001628280-24-00002.html",
-            source_type="web",
-            relevance_score=0.95,
-        ),
-        Source(
-            title="Tesla Inc. - 10-Q Q2 2024",
-            url="https://www.sec.gov/Archives/edgar/data/1318605/0001628280-24-00003.pdf",
-            source_type="web",
-            relevance_score=0.92,
-        ),
-    ]
+    )
 
 
 @pytest.fixture
@@ -243,87 +227,61 @@ class TestHappyPath:
     async def test_get_recent_filings_returns_sources_with_content(
         self,
         financial_statement_tool: FinancialStatementTool,
-        sample_sec_filing_sources: list[Source],
         sample_html_filing_content: str,
     ) -> None:
-        """Test that get_recent_filings returns SEC filings with content.
-
-        Verifies that:
-        - Web search is called with correct query
-        - Filings are filtered to HTML/PDF documents
-        - Content is fetched and added to sources
-        - Source type is set to 'sec_filing'
-        """
-        # Mock web search to return SEC filing sources
-        financial_statement_tool.web_search.search = AsyncMock(  # type: ignore[method-assign]
-            return_value=sample_sec_filing_sources
+        """Official selections are retrieved and digested without search classification."""
+        selected = selected_filing()
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(return_value=SecFilingLookup(filings=[selected]))
+        )
+        financial_statement_tool.fetch_filing_content = AsyncMock(
+            return_value=sample_html_filing_content
         )
 
-        # Mock HTTP client to return HTML content
-        with patch("httpx.AsyncClient") as mock_client_class:
-            mock_response = Mock()
-            mock_response.text = sample_html_filing_content
-            mock_response.content = b""
-            mock_response.headers = {"content-type": "text/html"}
-            mock_response.raise_for_status = Mock()
+        results = await financial_statement_tool.get_recent_filings("AAPL", max_results=3)
 
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client_class.return_value.__aenter__.return_value = mock_client
-
-            results = await financial_statement_tool.get_recent_filings("TSLA", max_results=3)
-
-            # Verify web search was called correctly
-            financial_statement_tool.web_search.search.assert_called_once()
-            call_args = financial_statement_tool.web_search.search.call_args
-            assert "TSLA" in call_args[1]["query"]
-            assert "10-K" in call_args[1]["query"] or "10-Q" in call_args[1]["query"]
-            assert "sec.gov" in call_args[1]["include_domains"]
-
-            # Verify results
-            assert len(results) > 0
-            assert all(isinstance(source, Source) for source in results)
-
-            # Verify first source has content
-            assert results[0].source_type == "sec_filing"
-            assert results[0].summary is not None
-            assert len(results[0].summary) > 0
+        financial_statement_tool.edgar_client.select_filings.assert_awaited_once_with(
+            "AAPL", ["10-K", "10-Q"], 3
+        )
+        assert isinstance(results, FilingRetrievalResult)
+        assert results.failures == []
+        assert [source.url for source in results.sources] == [selected.url]
+        assert results.sources[0].source_type == "sec_filing"
+        assert results.sources[0].summary is not None
 
     @pytest.mark.asyncio
     async def test_get_annual_reports_filters_to_10k(
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that get_annual_reports only requests 10-K filings.
+        """Annual-report retrieval forwards only the 10-K form to EDGAR."""
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(return_value=SecFilingLookup())
+        )
 
-        This convenience method should automatically filter to annual reports.
-        """
-        financial_statement_tool.web_search.search = AsyncMock(return_value=[])  # type: ignore[method-assign]
+        result = await financial_statement_tool.get_annual_reports("AAPL", max_results=3)
 
-        await financial_statement_tool.get_annual_reports("TSLA", max_results=3)
-
-        # Verify web search was called with 10-K filing type
-        call_args = financial_statement_tool.web_search.search.call_args
-        assert "10-K" in call_args[1]["query"]
-        assert "10-Q" not in call_args[1]["query"]
+        financial_statement_tool.edgar_client.select_filings.assert_awaited_once_with(
+            "AAPL", ["10-K"], 3
+        )
+        assert result.sources == []
 
     @pytest.mark.asyncio
     async def test_get_quarterly_reports_filters_to_10q(
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that get_quarterly_reports only requests 10-Q filings.
+        """Quarterly-report retrieval forwards only the 10-Q form to EDGAR."""
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(return_value=SecFilingLookup())
+        )
 
-        This convenience method should automatically filter to quarterly reports.
-        """
-        financial_statement_tool.web_search.search = AsyncMock(return_value=[])  # type: ignore[method-assign]
+        result = await financial_statement_tool.get_quarterly_reports("AAPL", max_results=4)
 
-        await financial_statement_tool.get_quarterly_reports("TSLA", max_results=4)
-
-        # Verify web search was called with 10-Q filing type
-        call_args = financial_statement_tool.web_search.search.call_args
-        assert "10-Q" in call_args[1]["query"]
-        assert "10-K" not in call_args[1]["query"]
+        financial_statement_tool.edgar_client.select_filings.assert_awaited_once_with(
+            "AAPL", ["10-Q"], 4
+        )
+        assert result.sources == []
 
     @pytest.mark.asyncio
     async def test_fetch_filing_content_html_format(
@@ -609,87 +567,36 @@ class TestEdgeCases:
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that index pages and non-document URLs are filtered out.
+        """Only documents selected from official metadata reach content retrieval."""
+        selected = selected_filing(primary_document="aapl-20241228.htm")
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(return_value=SecFilingLookup(filings=[selected]))
+        )
+        financial_statement_tool.fetch_filing_content = AsyncMock(return_value="filing text")
 
-        Only actual filing documents (.htm, .html, .pdf) should be included.
-        """
-        # Mix of document and non-document URLs
-        mixed_sources = [
-            Source(
-                title="SEC Filing Index",
-                url="https://www.sec.gov/cgi-bin/browse-edgar",
-                source_type="web",
-            ),
-            Source(
-                title="10-K Filing",
-                url="https://www.sec.gov/Archives/edgar/data/test.htm",
-                source_type="web",
-            ),
-            Source(
-                title="Company Page",
-                url="https://www.sec.gov/company/1318605",
-                source_type="web",
-            ),
-            Source(
-                title="10-Q PDF",
-                url="https://www.sec.gov/Archives/edgar/data/test.pdf",
-                source_type="web",
-            ),
+        result = await financial_statement_tool.get_recent_filings("AAPL")
+
+        financial_statement_tool.fetch_filing_content.assert_awaited_once_with(selected.url)
+        assert [source.primary_document for source in result.sources] == [
+            "aapl-20241228.htm"
         ]
-
-        financial_statement_tool.web_search.search = AsyncMock(return_value=mixed_sources)  # type: ignore[method-assign]
-
-        with patch("httpx.AsyncClient") as mock_client_class:
-            mock_response = Mock()
-            mock_response.text = "<html><body>Test</body></html>"
-            mock_response.headers = {"content-type": "text/html"}
-            mock_response.raise_for_status = Mock()
-
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client_class.return_value.__aenter__.return_value = mock_client
-
-            results = await financial_statement_tool.get_recent_filings("TSLA")
-
-            # Should only include .htm and .pdf URLs
-            assert all(
-                any(ext in source.url.lower() for ext in [".htm", ".html", ".pdf"])
-                for source in results
-            )
 
     @pytest.mark.asyncio
     async def test_get_recent_filings_respects_max_results(
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that max_results parameter correctly limits returned filings.
+        """The requested result limit is enforced by the official selector."""
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(return_value=SecFilingLookup())
+        )
 
-        Even if web search returns many results, should only return max_results.
-        """
-        many_sources = [
-            Source(
-                title=f"10-K Filing {i}",
-                url=f"https://www.sec.gov/Archives/edgar/data/{i}.htm",
-                source_type="web",
-            )
-            for i in range(20)
-        ]
+        result = await financial_statement_tool.get_recent_filings("AAPL", max_results=5)
 
-        financial_statement_tool.web_search.search = AsyncMock(return_value=many_sources)  # type: ignore[method-assign]
-
-        with patch("httpx.AsyncClient") as mock_client_class:
-            mock_response = Mock()
-            mock_response.text = "<html><body>Test</body></html>"
-            mock_response.headers = {"content-type": "text/html"}
-            mock_response.raise_for_status = Mock()
-
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client_class.return_value.__aenter__.return_value = mock_client
-
-            results = await financial_statement_tool.get_recent_filings("TSLA", max_results=5)
-
-            assert len(results) <= 5
+        financial_statement_tool.edgar_client.select_filings.assert_awaited_once_with(
+            "AAPL", ["10-K", "10-Q"], 5
+        )
+        assert result.sources == []
 
     @pytest.mark.asyncio
     async def test_fetch_filing_content_limits_to_50k_characters(
@@ -826,38 +733,17 @@ class TestEdgeCases:
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that extracted filing periods are added to source summary field.
-
-        When a period is extracted from the title, it should be prepended to the summary.
-        """
-        sources_with_periods = [
-            Source(
-                title="Tesla Inc. - 10-Q - Q1 2024",
-                url="https://www.sec.gov/test.htm",
-                source_type="web",
-            ),
-        ]
-
-        financial_statement_tool.web_search.search = AsyncMock(  # type: ignore[method-assign]
-            return_value=sources_with_periods
+        """The selected metadata retains the authoritative report period."""
+        selected = selected_filing(form="10-Q")
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(return_value=SecFilingLookup(filings=[selected]))
         )
+        financial_statement_tool.fetch_filing_content = AsyncMock(return_value="filing text")
 
-        with patch("httpx.AsyncClient") as mock_client_class:
-            mock_response = Mock()
-            mock_response.text = "<html><body>Content</body></html>"
-            mock_response.headers = {"content-type": "text/html"}
-            mock_response.raise_for_status = Mock()
+        result = await financial_statement_tool.get_recent_filings("AAPL", ["10-Q"])
 
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client_class.return_value.__aenter__.return_value = mock_client
-
-            results = await financial_statement_tool.get_recent_filings("TSLA")
-
-            assert len(results) > 0
-            # Summary should include filing period
-            assert results[0].summary is not None
-            assert "Q1 2024" in results[0].summary
+        assert result.sources[0].form == "10-Q"
+        assert result.sources[0].period_end == "2024-12-28"
 
 
 # Error Handling Tests
@@ -1026,13 +912,13 @@ class TestErrorHandling:
             assert content == ""
 
     @pytest.mark.asyncio
-    async def test_pdf_extraction_without_pypdf_returns_error_message(
+    async def test_pdf_extraction_without_pypdf_returns_contained_failure(
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that PDF extraction without pypdf library returns helpful error.
+        """Test that PDF extraction without pypdf library returns no digestable content.
 
-        If pypdf is not installed, should return clear error message instead of crashing.
+        If pypdf is not installed, callers receive a contained failure result.
         """
         url = "https://www.sec.gov/test.pdf"
         pdf_bytes = b"%PDF-1.4 test"
@@ -1059,16 +945,14 @@ class TestErrorHandling:
             with patch("builtins.__import__", side_effect=mock_import):
                 content = await financial_statement_tool.fetch_filing_content(url)
 
-                assert content is not None
-                assert "ERROR" in content
-                assert "pypdf" in content
+                assert content is None
 
     @pytest.mark.asyncio
-    async def test_pdf_extraction_with_corrupted_pdf_returns_empty(
+    async def test_pdf_extraction_with_corrupted_pdf_returns_none(
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that corrupted PDF content returns empty string.
+        """Test that corrupted PDF content returns no digestable content.
 
         If PDF parsing fails, should handle gracefully.
         """
@@ -1090,7 +974,7 @@ class TestErrorHandling:
 
                 content = await financial_statement_tool.fetch_filing_content(url)
 
-                assert content == ""
+                assert content is None
 
     @pytest.mark.asyncio
     async def test_pdf_page_extraction_failure_continues(
@@ -1140,52 +1024,28 @@ class TestErrorHandling:
         self,
         financial_statement_tool: FinancialStatementTool,
     ) -> None:
-        """Test that filing retrieval continues when individual content fetches fail.
-
-        If one filing's content can't be fetched (returns None), it is skipped,
-        but processing continues for remaining filings.
-        """
-        sources = [
-            Source(
-                title="Filing 1",
-                url="https://www.sec.gov/filing1.htm",
-                source_type="web",
-            ),
-            Source(
-                title="Filing 2",
-                url="https://www.sec.gov/filing2.htm",
-                source_type="web",
-            ),
-        ]
-
-        financial_statement_tool.web_search.search = AsyncMock(return_value=sources)  # type: ignore[method-assign]
-
-        with patch("httpx.AsyncClient") as mock_client_class:
-            # First request fails, second succeeds
-            mock_response_fail = Mock()
-            mock_response_fail.raise_for_status = Mock(
-                side_effect=httpx.HTTPStatusError(
-                    "Error", request=Mock(), response=Mock(status_code=500)
-                )
+        """One failed document produces a note without blocking another selection."""
+        failed = selected_filing(primary_document="failed.htm")
+        succeeded = selected_filing(
+            filed_date="2024-11-01",
+            accession_number="0000320193-24-000123",
+            primary_document="succeeded.htm",
+        )
+        financial_statement_tool.edgar_client = Mock(
+            select_filings=AsyncMock(
+                return_value=SecFilingLookup(filings=[failed, succeeded])
             )
+        )
+        financial_statement_tool.fetch_filing_content = AsyncMock(
+            side_effect=[None, "ITEM 1. BUSINESS\n" + "content " * 50]
+        )
 
-            mock_response_success = Mock()
-            mock_response_success.text = "<html><body>Content</body></html>"
-            mock_response_success.headers = {"content-type": "text/html"}
-            mock_response_success.raise_for_status = Mock()
+        result = await financial_statement_tool.get_recent_filings("AAPL")
 
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(
-                side_effect=[mock_response_fail, mock_response_success]
-            )
-            mock_client_class.return_value.__aenter__.return_value = mock_client
-
-            results = await financial_statement_tool.get_recent_filings("TSLA")
-
-            # Should return only the successful filing (first one returned None, skipped)
-            assert len(results) == 1
-            assert results[0].title == "Filing 2"
-            assert results[0].summary is not None
+        assert [source.url for source in result.sources] == [failed.url, succeeded.url]
+        assert result.sources[0].summary is None
+        assert result.sources[1].summary is not None
+        assert result.failures == [f"Content unavailable for {failed.url}."]
 
 
 # Model Validation Tests

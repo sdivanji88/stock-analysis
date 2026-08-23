@@ -57,6 +57,20 @@ Tracing remains disabled unless all three values are present. The integration la
 root runs `stock-analysis.agent-run` and does not set user or session identifiers because
 this application has no authenticated-user or conversation identity at its boundary.
 
+### Langfuse prompt evaluation
+
+`examples/run_langfuse_prompt_evaluation.py` compares three summarizer-only system-prompt
+variants against an existing hosted Langfuse dataset. Set the tracing credentials above plus
+`LANGFUSE_EVAL_DATASET_NAME` and `EVAL_JUDGE_MODEL`, then run:
+
+```bash
+uv run python examples/run_langfuse_prompt_evaluation.py
+```
+
+The dataset item input must contain `{"query": "..."}`. The runner ignores expected output,
+keeps graph/model/tool topology fixed, runs one item at a time, and uses the configured
+Ollama judge independently of `LLM_PROVIDER`.
+
 3. **Start the backend:**
    ```bash
    uv run langgraph dev

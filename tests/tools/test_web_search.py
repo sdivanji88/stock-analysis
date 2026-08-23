@@ -441,12 +441,12 @@ class TestEdgeCases:
             assert results[0].publication_date is None
 
     @pytest.mark.asyncio
-    async def test_source_type_determination_sec_filing(
+    async def test_sec_hosted_search_result_is_not_labelled_as_a_filing(
         self, web_search_tool: WebSearchTool, sample_tavily_response_with_sec_filing: dict[str, Any]
     ) -> None:
-        """Test that SEC filings are correctly identified.
+        """Search results cannot establish the SEC provenance required for filings.
 
-        URLs containing 'sec.gov' should be classified as 'sec_filing'.
+        The official EDGAR metadata boundary is the only producer of ``sec_filing`` sources.
         """
         with patch("httpx.AsyncClient") as mock_client_class:
             mock_response = Mock()
@@ -459,7 +459,7 @@ class TestEdgeCases:
 
             results = await web_search_tool.search("Tesla 10-K")
 
-            assert results[0].source_type == "sec_filing"
+            assert results[0].source_type == "web"
             assert "sec.gov" in results[0].url
 
     @pytest.mark.asyncio

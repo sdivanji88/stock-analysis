@@ -2,11 +2,12 @@
 
 import asyncio
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage
 
+from stock_analysis.models import Source
 from stock_analysis.orchestrator.research_orchestrator import (
     EDITOR_SUBAGENT,
     FUNDAMENTAL_ANALYST_SUBAGENT,
@@ -17,7 +18,9 @@ from stock_analysis.orchestrator.research_orchestrator import (
     _has_inline_http_url,
     _has_standalone_recommendation,
     create_stock_analysis_graph,
+    get_sec_filings,
 )
+from stock_analysis.tools.analyze_financial_statement import FilingRetrievalResult
 
 AgentOutput = str | Exception
 
@@ -192,6 +195,42 @@ def test_injected_agent_factory_receives_each_specialist_definition() -> None:
         "editor",
     ]
     assert all(supplied_model is model for _, supplied_model in captured)
+
+
+def test_prompt_override_changes_only_the_named_agent_without_global_mutation() -> None:
+    """Prompt experiments receive copied definitions and preserve specialist tools."""
+    model = FakeModel({})
+    captured: list[dict[str, Any]] = []
+
+    def agent_factory(definition: dict[str, Any], _: FakeModel) -> object:
+        captured.append(definition)
+        return object()
+
+    create_stock_analysis_graph(
+        model=model,
+        agent_factory=agent_factory,
+        enable_tracing=False,
+        prompt_overrides={"summarizer": "Experiment summarizer prompt"},
+    )
+
+    by_name = {definition["name"]: definition for definition in captured}
+    assert by_name["summarizer"]["system_prompt"] == "Experiment summarizer prompt"
+    assert by_name["summarizer"]["tools"] == []
+    assert by_name["fundamental-analyst"]["system_prompt"] == FUNDAMENTAL_ANALYST_SUBAGENT[
+        "system_prompt"
+    ]
+    assert SUMMARIZER_SUBAGENT["system_prompt"] != "Experiment summarizer prompt"
+
+
+def test_prompt_override_rejects_unknown_agent_name() -> None:
+    """Misspelled experiment targets fail before any graph construction occurs."""
+    with pytest.raises(ValueError, match="Unknown prompt override agent name\\(s\\): writer"):
+        create_stock_analysis_graph(
+            model=FakeModel({}),
+            agent_factory=lambda *_: object(),
+            enable_tracing=False,
+            prompt_overrides={"writer": "Not a valid agent"},
+        )
 
 
 @pytest.mark.parametrize(
@@ -615,3 +654,57 @@ def test_noneligible_ticker_requests_use_structured_extraction(user_request: str
 def test_bare_ticker_rejects_alphanumeric_or_underscore_substrings(user_request: str) -> None:
     """Only standalone uppercase-letter tokens qualify as deterministic bare tickers."""
     assert _bare_ticker(user_request) is None
+
+
+def test_sec_filing_display_includes_authoritative_provenance_and_partial_failure() -> None:
+    """Tool output exposes selected SEC metadata and contained content failures."""
+    source = Source(
+        title="AAPL 10-Q filed 2025-02-01",
+        url="https://www.sec.gov/Archives/edgar/data/320193/000032019325000045/aapl.htm",
+        source_type="sec_filing",
+        form="10-Q",
+        filed_date="2025-02-01",
+        period_end="2024-12-28",
+        cik="320193",
+        accession_number="0000320193-25-000045",
+        primary_document="aapl.htm",
+        summary="=== Management Discussion ===\nBounded digest",
+    )
+    retrieval = FilingRetrievalResult(
+        sources=[source], failures=["Content unavailable for https://www.sec.gov/example.htm."]
+    )
+
+    with patch(
+        "stock_analysis.orchestrator.research_orchestrator.filing_tool_instance.get_recent_filings",
+        new=AsyncMock(return_value=retrieval),
+    ):
+        output = asyncio.run(get_sec_filings("AAPL"))
+
+    for field in ("Form", "Filed", "Period end", "CIK", "Accession", "Primary document"):
+        assert f"**{field}**" in output
+    assert "Retrieval notes" in output
+    assert source.url in output
+
+
+def test_sec_filing_display_reports_metadata_failure_without_sources() -> None:
+    """No official metadata result is explicit and does not register a substitute source."""
+    retrieval = FilingRetrievalResult(
+        failures=["Official SEC metadata could not be retrieved."]
+    )
+
+    with (
+        patch(
+            "stock_analysis.orchestrator.research_orchestrator.filing_tool_instance.get_recent_filings",
+            new=AsyncMock(return_value=retrieval),
+        ),
+        patch(
+            "stock_analysis.orchestrator.research_orchestrator.source_tracker.register_sources"
+        ) as register_sources,
+    ):
+        output = asyncio.run(get_sec_filings("AAPL"))
+
+    register_sources.assert_not_called()
+    assert output == (
+        "## SEC Filings for AAPL\n\nNo results. "
+        "Official SEC metadata could not be retrieved."
+    )

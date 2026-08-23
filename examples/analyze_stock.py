@@ -54,23 +54,22 @@ async def analyze_stock(query: str) -> None:
 
 async def main():
     """Run example stock analyses."""
-
     try:
         # Example 1: Tesla analysis
         await analyze_stock("Should I invest in Tesla (TSLA)?")
+
+        # Uncomment to run more examples:
+
+        # Example 2: Apple analysis
+        await analyze_stock("What's your analysis on Apple stock(AAPL)?")
+
+        # Example 3: With specific focus
+        await analyze_stock("Analyze NVDA focusing on AI growth prospects")
+
+        # Example 4: Invalid query (to test validation)
+        await analyze_stock("What's the weather today?")
     finally:
         shutdown_langfuse_tracing(get_config())
-
-    # Uncomment to run more examples:
-
-    # Example 2: Apple analysis
-    # await analyze_stock("What's your analysis on Apple stock?")
-
-    # Example 3: With specific focus
-    # await analyze_stock("Analyze NVDA focusing on AI growth prospects")
-
-    # Example 4: Invalid query (to test validation)
-    # await analyze_stock("What's the weather today?")
 
 
 if __name__ == "__main__":

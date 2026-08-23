@@ -50,6 +50,11 @@ class Config(BaseSettings):
         ...,
         description="Tavily API key for web search functionality",
     )
+    sec_user_agent: str = Field(
+        default="Stock Analysis research contact@example.com",
+        min_length=8,
+        description="Identifying User-Agent sent to SEC EDGAR endpoints",
+    )
     langfuse_public_key: str | None = Field(
         default=None,
         description="Langfuse public key; enable tracing only with the complete Langfuse configuration",
@@ -61,6 +66,10 @@ class Config(BaseSettings):
     langfuse_base_url: str | None = Field(
         default=None,
         description="Langfuse Cloud region or self-hosted URL (HTTP allowed only for loopback hosts)",
+    )
+    langfuse_eval_dataset_name: str | None = Field(
+        default=None,
+        description="Hosted Langfuse dataset used by the prompt-evaluation example",
     )
 
     # Model Provider Configuration
@@ -77,6 +86,10 @@ class Config(BaseSettings):
         ge=512,
         le=200000,
         description="Context window reserved for Ollama model requests",
+    )
+    eval_judge_model: str | None = Field(
+        default=None,
+        description="Local Ollama model used only by the prompt-evaluation judge",
     )
 
     # Model Configuration
@@ -207,6 +220,17 @@ class Config(BaseSettings):
             )
         return v.rstrip("/")
 
+    @field_validator("langfuse_eval_dataset_name", "eval_judge_model")
+    @classmethod
+    def validate_evaluation_identifiers(cls, v: str | None, info: Any) -> str | None:
+        """Reject blank evaluation settings before an experiment can be started."""
+        if v is None:
+            return None
+        normalized = v.strip()
+        if not normalized or normalized.startswith("your_") or normalized.endswith("..."):
+            raise ValueError(f"{info.field_name} must be set to a valid identifier.")
+        return normalized
+
     @model_validator(mode="after")
     def validate_selected_provider(self) -> "Config":
         """
@@ -241,6 +265,20 @@ class Config(BaseSettings):
     def langfuse_enabled(self) -> bool:
         """Whether complete Langfuse credentials are configured for this process."""
         return self.langfuse_public_key is not None
+
+    def require_langfuse_evaluation_settings(self) -> None:
+        """Raise a focused error when the standalone evaluation runner lacks settings."""
+        if not self.langfuse_enabled:
+            raise ValueError(
+                "LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, and LANGFUSE_BASE_URL "
+                "are required to run prompt evaluation."
+            )
+        if self.langfuse_eval_dataset_name is None:
+            raise ValueError(
+                "LANGFUSE_EVAL_DATASET_NAME is required to run prompt evaluation."
+            )
+        if self.eval_judge_model is None:
+            raise ValueError("EVAL_JUDGE_MODEL is required to run prompt evaluation.")
 
     def get_authoritative_domains(self) -> list[str]:
         """

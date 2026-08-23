@@ -10,7 +10,7 @@ Used primarily by the Technical Analyst agent.
 
 import logging
 import re
-from typing import Optional
+from dataclasses import dataclass, field
 from datetime import datetime
 
 import httpx
@@ -18,10 +18,25 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
 from stock_analysis.models import Source
-from stock_analysis.tools.web_search import WebSearchTool
+from stock_analysis.tools.sec_edgar import (
+    SecEdgarClient,
+    SecFilingLookup,
+    is_canonical_archives_url,
+)
 from stock_analysis.utils.config import get_config
 
 logger = logging.getLogger(__name__)
+
+DIGEST_MAX_CHARS = 4_800
+DIGEST_SECTION_MAX_CHARS = 1_200
+DIGEST_MIN_SUBSTANTIVE_CHARS = 250
+DIGEST_SECTION_PATTERNS = (
+    (r"ITEM\s+1A\.?\s*RISK\s+FACTORS", "Risk Factors"),
+    (r"ITEM\s+2\.?\s*MANAGEMENT'?S?\s+DISCUSSION", "Management Discussion"),
+    (r"ITEM\s+7\.?\s*MANAGEMENT'?S?\s+DISCUSSION", "Management Discussion"),
+    (r"CONSOLIDATED\s+STATEMENTS?\s+OF\s+OPERATIONS", "Income Statement"),
+    (r"CONSOLIDATED\s+STATEMENTS?\s+OF\s+CASH\s+FLOWS?", "Cash Flow Statement"),
+)
 
 
 class FilingDocument(BaseModel):
@@ -30,12 +45,24 @@ class FilingDocument(BaseModel):
     """
     ticker: str
     filing_type: str
-    filing_date: Optional[datetime] = None
-    period_ending: Optional[str] = None
+    filing_date: datetime | None = None
+    period_ending: str | None = None
     url: str
     format: str  # "html" or "pdf"
     content: str  # Extracted text content
     title: str
+
+
+@dataclass
+class FilingRetrievalResult:
+    """Selected SEC sources and contained metadata/content retrieval failures."""
+
+    sources: list[Source] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+
+    @property
+    def is_partial(self) -> bool:
+        return bool(self.sources and self.failures)
 
 
 class FinancialStatementTool:
@@ -54,17 +81,18 @@ class FinancialStatementTool:
         filings = await tool.get_recent_filings("TSLA", filing_types=["10-K", "10-Q"])
     """
 
-    def __init__(self) -> None:
+    def __init__(self, edgar_client: SecEdgarClient | None = None) -> None:
         """Initialize the financial statement tool."""
-        self.web_search = WebSearchTool()
         self.config = get_config()
+        self.edgar_client = edgar_client or SecEdgarClient(self.config)
+        self._is_canonical_archives_url = is_canonical_archives_url
 
     async def get_recent_filings(
         self,
         ticker: str,
-        filing_types: Optional[list[str]] = None,
+        filing_types: list[str] | None = None,
         max_results: int = 5,
-    ) -> list[Source]:
+    ) -> FilingRetrievalResult:
         """
         Get recent SEC filings for a company with actual content.
 
@@ -75,7 +103,7 @@ class FinancialStatementTool:
             max_results: Maximum number of filings to retrieve
 
         Returns:
-            list[Source]: List of SEC filing sources with content in summary field
+            FilingRetrievalResult: Official SEC sources and any contained failures.
 
         Design note: We prioritize HTML format for easier parsing, but fall back
         to PDF if needed. The content is stored in the Source.summary field.
@@ -83,58 +111,26 @@ class FinancialStatementTool:
         if filing_types is None:
             filing_types = ["10-K", "10-Q"]
 
-        # Build query for SEC filings
-        filing_query = " OR ".join(filing_types)
-        query = f"{ticker} {filing_query} SEC filing site:sec.gov"
-
-        logger.info(f"Searching SEC filings for {ticker}: {filing_types}")
-
-        # Search for filing URLs
-        sources = await self.web_search.search(
-            query=query,
-            max_results=max_results * 2,  # Get more results to filter
-            search_depth="advanced",
-            include_domains=["sec.gov"],
+        logger.info("Selecting official SEC filings for %s: %s", ticker, filing_types)
+        selection: SecFilingLookup = await self.edgar_client.select_filings(
+            ticker, filing_types, max_results
         )
-
-        # Filter to actual filing documents
-        filing_sources = []
-        for source in sources:
-            # Look for filing documents (not index pages)
-            if any(pattern in source.url.lower() for pattern in ['.htm', '.html', '.pdf']):
-                source.source_type = "sec_filing"
-
-                # Try to extract filing period
-                period = self.extract_filing_period(source.title)
-                if period:
-                    source.summary = f"Filing period: {period}\n\n"
-
-                filing_sources.append(source)
-
-                if len(filing_sources) >= max_results:
-                    break
-
-        logger.info(f"Found {len(filing_sources)} SEC filings for {ticker}")
-
-        # Fetch content for each filing
-        enriched_sources = []
-        for source in filing_sources:
+        result = FilingRetrievalResult(failures=list(selection.failures))
+        for selected in selection.filings:
+            source = selected.to_source()
             try:
                 content = await self.fetch_filing_content(source.url)
                 if content:
-                    # Add content to summary field
-                    existing_summary = source.summary or ""
-                    source.summary = existing_summary + content
-                    enriched_sources.append(source)
-                    logger.info(f"Successfully retrieved content for {source.title[:50]}...")
-            except Exception as e:
-                logger.warning(f"Failed to fetch content for {source.url}: {str(e)}")
-                # Still include the source even if we can't fetch content
-                enriched_sources.append(source)
+                    source.summary = self._digest_content(content)
+                else:
+                    result.failures.append(f"Content unavailable for {source.url}.")
+            except Exception:
+                logger.exception("SEC filing content retrieval failed for %s", source.url)
+                result.failures.append(f"Content retrieval failed for {source.url}.")
+            result.sources.append(source)
+        return result
 
-        return enriched_sources
-
-    async def fetch_filing_content(self, url: str) -> Optional[str]:
+    async def fetch_filing_content(self, url: str) -> str | None:
         """
         Fetch the actual content of a SEC filing.
 
@@ -149,14 +145,15 @@ class FinancialStatementTool:
         Design note: We limit content length to avoid overwhelming the LLM context.
         We extract key sections and summarize when needed.
         """
+        validator = getattr(self, "_is_canonical_archives_url", is_canonical_archives_url)
+        if not validator(url):
+            logger.warning("Refusing noncanonical SEC filing URL: %s", url)
+            return None
         try:
-            # SEC.gov requires proper User-Agent headers per robots.txt
-            # See: https://www.sec.gov/os/accessing-edgar-data
             headers = {
-                "User-Agent": "StockAnalysisTool/1.0 (research purposes; compliance@example.com)",
+                "User-Agent": self.config.sec_user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/pdf,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Encoding": "gzip, deflate",
-                "Host": "www.sec.gov",
             }
 
             async with httpx.AsyncClient(
@@ -170,6 +167,9 @@ class FinancialStatementTool:
                 # Try to fetch the document
                 response = await client.get(url, follow_redirects=True)
                 response.raise_for_status()
+                if not validator(str(response.url)):
+                    logger.warning("SEC filing redirect escaped canonical Archives URL: %s", response.url)
+                    return None
 
                 content_type = response.headers.get("content-type", "").lower()
 
@@ -221,14 +221,8 @@ class FinancialStatementTool:
             chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
             text = "\n".join(chunk for chunk in chunks if chunk)
 
-            # Extract key sections (look for common SEC filing section headers)
-            sections = self._extract_key_sections(text)
-
-            if sections:
-                content = "\n\n".join(sections)
-            else:
-                # If we can't find sections, just take first portion
-                content = text[:50000]  # Limit to ~50k characters
+            # Digest selection needs the original ordering to reject table-of-contents copies.
+            content = text[:50000]
 
             logger.debug(f"Extracted {len(content)} characters from HTML filing")
             return content
@@ -237,7 +231,38 @@ class FinancialStatementTool:
             logger.error(f"Error parsing HTML content: {str(e)}")
             return ""
 
-    async def _extract_pdf_content(self, pdf_bytes: bytes, url: str) -> str:
+    def _digest_content(self, content: str) -> str:
+        """Produce a bounded, non-overlapping filing digest with section provenance."""
+        upper = content.upper()
+        matches: list[tuple[int, str]] = []
+        for pattern, label in DIGEST_SECTION_PATTERNS:
+            for match in re.finditer(pattern, upper):
+                matches.append((match.start(), label))
+        matches.sort()
+
+        selected: list[tuple[int, str]] = []
+        for label in dict.fromkeys(label for _, label in matches):
+            candidates = [position for position, candidate_label in matches if candidate_label == label]
+            for start in reversed(candidates):
+                next_starts = [position for position, _ in matches if position > start]
+                boundary = min(next_starts) if next_starts else len(content)
+                if boundary - start >= DIGEST_MIN_SUBSTANTIVE_CHARS:
+                    selected.append((start, label))
+                    break
+        selected.sort()
+
+        parts: list[str] = []
+        for index, (start, label) in enumerate(selected):
+            next_start = selected[index + 1][0] if index + 1 < len(selected) else len(content)
+            end = min(next_start, start + DIGEST_SECTION_MAX_CHARS)
+            excerpt = content[start:end].strip()
+            if excerpt:
+                parts.append(f"=== {label} [characters {start}:{end}] ===\n{excerpt}")
+        if not parts:
+            parts.append(content[:DIGEST_MAX_CHARS].strip())
+        return "\n\n".join(parts)[:DIGEST_MAX_CHARS]
+
+    async def _extract_pdf_content(self, pdf_bytes: bytes, url: str) -> str | None:
         """
         Extract text content from PDF SEC filing.
 
@@ -249,18 +274,19 @@ class FinancialStatementTool:
             str: Extracted text content
 
         Design note: Uses pypdf library to extract text from PDF. If extraction
-        fails, we log the error and return empty string rather than failing completely.
+        fails, we log the error and return None rather than creating a misleading digest.
         """
         try:
             # Import pypdf here to avoid import errors if not installed
             try:
-                from pypdf import PdfReader
                 from io import BytesIO
+
+                from pypdf import PdfReader
             except ImportError:
                 logger.error(
                     "pypdf library not installed. Install with: uv add pypdf"
                 )
-                return "ERROR: PDF parsing library not available. Please install pypdf."
+                return None
 
             # Create PDF reader from bytes
             pdf_file = BytesIO(pdf_bytes)
@@ -272,32 +298,30 @@ class FinancialStatementTool:
 
             logger.info(f"Extracting text from {num_pages} pages of PDF filing")
 
-            text_parts = []
+            text_parts: list[str] = []
             for page_num in range(num_pages):
                 try:
                     page = reader.pages[page_num]
-                    text_parts.append(page.extract_text())
+                    text = page.extract_text()
+                    if text:
+                        text_parts.append(text)
                 except Exception as e:
                     logger.warning(f"Error extracting page {page_num}: {str(e)}")
                     continue
 
             full_text = "\n\n".join(text_parts)
+            if not full_text.strip():
+                logger.warning("PDF filing contained no extractable text: %s", url)
+                return None
 
-            # Extract key sections
-            sections = self._extract_key_sections(full_text)
-
-            if sections:
-                content = "\n\n".join(sections)
-            else:
-                # Limit length if no sections found
-                content = full_text[:50000]
+            content = full_text[:50000]
 
             logger.debug(f"Extracted {len(content)} characters from PDF filing")
             return content
 
         except Exception as e:
             logger.error(f"Error extracting PDF content: {str(e)}")
-            return ""
+            return None
 
     def _extract_key_sections(self, text: str) -> list[str]:
         """
@@ -341,7 +365,7 @@ class FinancialStatementTool:
 
     async def get_annual_reports(
         self, ticker: str, max_results: int = 3
-    ) -> list[Source]:
+    ) -> FilingRetrievalResult:
         """
         Get recent 10-K annual reports with content.
 
@@ -350,7 +374,7 @@ class FinancialStatementTool:
             max_results: Maximum number of reports
 
         Returns:
-            list[Source]: List of 10-K filing sources with content
+            FilingRetrievalResult: Official 10-K filing sources and failures
         """
         return await self.get_recent_filings(
             ticker=ticker,
@@ -360,7 +384,7 @@ class FinancialStatementTool:
 
     async def get_quarterly_reports(
         self, ticker: str, max_results: int = 4
-    ) -> list[Source]:
+    ) -> FilingRetrievalResult:
         """
         Get recent 10-Q quarterly reports with content.
 
@@ -369,7 +393,7 @@ class FinancialStatementTool:
             max_results: Maximum number of reports
 
         Returns:
-            list[Source]: List of 10-Q filing sources with content
+            FilingRetrievalResult: Official 10-Q filing sources and failures
         """
         return await self.get_recent_filings(
             ticker=ticker,
@@ -377,7 +401,7 @@ class FinancialStatementTool:
             max_results=max_results,
         )
 
-    def extract_filing_period(self, filing_title: str) -> Optional[str]:
+    def extract_filing_period(self, filing_title: str) -> str | None:
         """
         Extract the filing period from a filing title.
 
@@ -401,7 +425,3 @@ class FinancialStatementTool:
                 return match.group(0)
 
         return None
-
-
-# Add missing import
-from pydantic import BaseModel

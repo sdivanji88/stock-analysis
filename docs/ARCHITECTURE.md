@@ -18,3 +18,15 @@ BUY/HOLD/SELL recommendation. `tools` hide external data access;
 selected provider to its chat-model interface, including the configured Ollama context
 window. Optional Langfuse tracing is flushed and shut down by short-lived example
 processes after their final analysis.
+
+The Langfuse prompt-evaluation example is a separate execution path: it fetches an existing
+dataset by name, creates a fresh graph for each summarizer-only prompt override, and serially
+runs the fixed stock-analysis wrapper for each item `input["query"]`. Its direct ChatOllama
+judge uses `EVAL_JUDGE_MODEL`, `OLLAMA_BASE_URL`, and `OLLAMA_NUM_CTX`; it does not inherit
+the application model provider.
+
+`tools/sec_edgar.py` is the SEC boundary: it maps ticker to CIK and selects only
+requested 10-K/10-Q filings (including amendments) from official SEC submissions metadata.
+It sorts by filing date and builds canonical Archives URLs. `analyze_financial_statement.py`
+owns bounded content retrieval and non-overlapping digests; it returns selected sources with
+explicit metadata/content failures. Web search cannot authorize an SEC filing.

@@ -78,7 +78,7 @@ def financial_news_tool(mock_config: Any, mock_web_search_tool: AsyncMock) -> Fi
 def sample_news_sources() -> list[Source]:
     """Create sample news sources with various source_type values.
 
-    Includes a mix of web, financial_news, pdf, and sec_filing sources
+    Includes a mix of web, financial_news, pdf, and filing-document sources
     to test filtering behavior.
     """
     return [
@@ -97,7 +97,7 @@ def sample_news_sources() -> list[Source]:
         Source(
             title="Tesla 10-K Filing 2024",
             url="https://sec.gov/tesla-10k-2024.pdf",
-            source_type="sec_filing",
+            source_type="filing_document",
             relevance_score=0.85,
         ),
         Source(
@@ -531,7 +531,7 @@ class TestEdgeCases:
             Source(
                 title="SEC Filing",
                 url="https://sec.gov/filing",
-                source_type="sec_filing",
+                source_type="filing_document",
             ),
             Source(
                 title="Research Paper",
@@ -730,8 +730,17 @@ class TestSourceTypeFiltering:
         sources = [
             Source(
                 title="10-K Filing",
-                url="https://sec.gov/10k",
+                url=(
+                    "https://www.sec.gov/Archives/edgar/data/320193/"
+                    "000032019324000123/aapl-20240928.htm"
+                ),
                 source_type="sec_filing",
+                form="10-K",
+                filed_date="2024-11-01",
+                period_end="2024-09-28",
+                cik="320193",
+                accession_number="0000320193-24-000123",
+                primary_document="aapl-20240928.htm",
             ),
         ]
         mock_web_search_tool.search.return_value = sources

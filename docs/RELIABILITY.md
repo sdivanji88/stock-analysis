@@ -6,3 +6,9 @@ documented. Analysts run sequentially to limit upstream rate pressure.
 Ollama server and pulled model. In both modes Tavily failures are surfaced by research tools.
 The backend is developed locally through LangGraph on port 2024; production deployment,
 metrics, tracing, and alerting are not yet defined.
+
+SEC filing selection is authoritative only when ticker and submissions metadata are returned
+by SEC EDGAR. The configured `SEC_USER_AGENT` identifies the client to EDGAR. Metadata,
+transport, and content failures are logged and returned as explicit no-result or partial-result
+notes; they never cause a search result to be presented as an official filing. Filing digests
+are capped at 4,800 characters, with 1,200 characters per non-overlapping section.

@@ -231,9 +231,7 @@ class WebSearchTool:
         """
         url_lower = url.lower()
 
-        if "sec.gov" in url_lower:
-            return "sec_filing"
-        elif url_lower.endswith(".pdf"):
+        if url_lower.endswith(".pdf"):
             return "pdf"
         elif any(
             domain in url_lower

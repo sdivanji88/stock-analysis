@@ -53,6 +53,9 @@ evaluation_report.md
 evaluation_data.json
 EVALUATION_SUMMARY.md
 EVALUATION_QUICKSTART.md
+*-lf-events-export-*.json
+*-lf-dataset_items-export-*.json
+*-lf-scores-export-*.json
 
 # OS
 .DS_Store

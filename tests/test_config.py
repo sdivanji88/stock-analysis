@@ -316,6 +316,43 @@ class TestAPIKeyValidation:
         assert config.langfuse_enabled is True
         assert config.langfuse_base_url == "https://us.cloud.langfuse.com"
 
+    def test_prompt_evaluation_settings_require_non_blank_identifiers(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """Evaluation names are optional for the app but cannot be blank when supplied."""
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_EVAL_DATASET_NAME": "   ",
+            "EVAL_JUDGE_MODEL": "llama3.2:3b",
+        }
+
+        with patch.dict(os.environ, environment, clear=True):
+            with pytest.raises(ValidationError, match="langfuse_eval_dataset_name"):
+                Config()
+
+    def test_prompt_evaluation_requires_its_own_settings(
+        self, valid_env_vars: dict[str, str]
+    ) -> None:
+        """The application remains trace-optional while the runner fails clearly."""
+        with patch.dict(os.environ, valid_env_vars, clear=True):
+            config = Config()
+
+        with pytest.raises(ValueError, match="LANGFUSE_PUBLIC_KEY"):
+            config.require_langfuse_evaluation_settings()
+
+        environment = {
+            **valid_env_vars,
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+            "LANGFUSE_SECRET_KEY": "sk-lf-test",
+            "LANGFUSE_BASE_URL": "https://cloud.langfuse.com",
+            "LANGFUSE_EVAL_DATASET_NAME": "prompt-eval",
+            "EVAL_JUDGE_MODEL": "llama3.2:3b",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            configured = Config()
+
+        configured.require_langfuse_evaluation_settings()
+
     def test_langfuse_rejects_invalid_base_url(
         self, valid_env_vars: dict[str, str]
     ) -> None:

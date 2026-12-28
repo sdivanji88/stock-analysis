@@ -65,10 +65,20 @@ Thumbs.db
 .langgraph/
 .langgraph_api/
 
-# Claude local state, while retaining the checked-in role prompts.
-.claude/*
-!.claude/agents/
-!.claude/agents/*.md
+# Local agent configuration and development notes
+/.claude/
+/.claude-review.md
+/CLAUDE.md
+/claude-progress.md
+/clean-state-checklist.md
+/evaluator-rubric.md
+/feature_list.json
+/quality-document.md
+/session-handoff.md
+/docs/superpowers/
+/docs/architecture-rules.md
+/docs/ollama-workflow-reliability.md
+/tests/TEST_COVERAGE_SUMMARY.md
 
 # Local OCR server output
 /ocr_debug.log

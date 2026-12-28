@@ -5,7 +5,7 @@ Design rationale: This is a specialized wrapper around the web search tool that
 focuses specifically on financial news from authoritative sources. It provides
 a simpler interface for agents that just need news without configuring search parameters.
 
-Note from CLAUDE.md: Call this tool only once per query, unless specifically asked
+Call this tool only once per query, unless specifically asked
 for additional news. If news results are already available, do not call again.
 """
 

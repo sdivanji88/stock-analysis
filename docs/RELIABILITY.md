@@ -4,8 +4,9 @@ documented. Analysts run sequentially to limit upstream rate pressure.
 
 `LLM_PROVIDER=anthropic` requires an API key. `LLM_PROVIDER=ollama` requires a reachable
 Ollama server and pulled model. In both modes Tavily failures are surfaced by research tools.
-The backend is developed locally through LangGraph on port 2024; production deployment,
-metrics, tracing, and alerting are not yet defined.
+The backend runs locally through LangGraph on port 2024. See the
+[Langfuse tracing setup](../README.md#optional-langfuse-tracing) for optional observability.
+Production deployment, metrics, and alerting are not yet defined.
 
 SEC filing selection is authoritative only when ticker and submissions metadata are returned
 by SEC EDGAR. The configured `SEC_USER_AGENT` identifies the client to EDGAR. Metadata,

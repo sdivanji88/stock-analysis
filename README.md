@@ -94,11 +94,10 @@ Ollama judge independently of `LLM_PROVIDER`.
 
 ## Documentation
 
-See [CLAUDE.md](./CLAUDE.md) for comprehensive documentation on:
-- Project architecture and philosophy
-- Development setup and tooling
-- Agent workflow and data models
-- Code quality standards
+- [Product scope](docs/PRODUCT.md)
+- [Architecture and agent workflow](docs/ARCHITECTURE.md)
+- [Reliability and failure handling](docs/RELIABILITY.md)
+- [Usage examples](examples/README.md)
 
 ## How It Works
 
@@ -146,4 +145,4 @@ uv run python examples/analyze_stock.py
 
 ## License
 
-MIT
+[MIT License](LICENSE)

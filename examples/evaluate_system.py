@@ -2,7 +2,7 @@
 Comprehensive evaluation script for the stock analysis system.
 
 This script assesses system quality using quantitative metrics and LLM-as-judge
-qualitative evaluation, as specified in CLAUDE.md.
+qualitative evaluation.
 
 Usage:
     # Start LangGraph server first: langgraph dev
@@ -381,7 +381,7 @@ OVERALL_ASSESSMENT: [2-3 sentences summarizing strengths and weaknesses]
         qualitative: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Check if metrics meet quality thresholds from CLAUDE.md.
+        Check whether the metrics meet the evaluation thresholds.
 
         Thresholds:
         - Synthesis quality: ≥4.0 average, no dimension <3.5
@@ -613,7 +613,6 @@ Total sources: {len(sources)}
 
 ### Strengths
 - Multi-agent architecture with deepagents framework
-- Strategic programming approach (CLAUDE.md philosophy)
 - Type-safe models with Pydantic
 - Hybrid model approach for rate limit management
 
@@ -641,7 +640,6 @@ Total sources: {len(sources)}
 ## References
 
 - System architecture: `/src/stock_analysis/orchestrator/research_orchestrator.py`
-- Quality standards: `CLAUDE.md`
 - Evaluation framework: `examples/evaluate_system.py`
 """
 

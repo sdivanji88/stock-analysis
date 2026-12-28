@@ -69,3 +69,6 @@ Thumbs.db
 .claude/*
 !.claude/agents/
 !.claude/agents/*.md
+
+# Local OCR server output
+/ocr_debug.log
